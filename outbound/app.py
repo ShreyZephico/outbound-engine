@@ -695,21 +695,20 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             timeline = (f'<div class="card card-pad" style="margin-top:16px"><h3 style="font-size:14px;margin-bottom:12px">'
                         f'Activity</h3>{"<ul class=timeline>" + tl + "</ul>" if tl else "<p class=muted>No activity yet.</p>"}</div>')
             convo = _conversation(l, thread, tok, now, reps)
-        live = [a for a in acts if a.status in ("pending", "running", "awaiting_approval")]
-        past = [a for a in acts if a not in live]
-        next_html = ui.section("Coming up", f'<div class="card list">{"".join(_action_row(a, l.timezone, now) for a in live)}</div>',
-                               count=len(live)) if live else ""
-        past_html = (f'<details class="fold"><summary>Earlier actions <span class="count">{len(past)}</span></summary>'
-                     f'<div class="card list">{"".join(_action_row(a, l.timezone, now) for a in past)}</div></details>') if past else ""
-        seq_html = (f'<details class="fold"><summary>The 3-email sequence, LinkedIn note and Claude\'s drafts</summary>'
-                    f'{emails}{qa_html}</details>') if copy.get("email_step_1") else ""
-        if l.status == LeadStatus.READY:  # still needs a decision: the drafts are the main content
-            main = ui.section("Review the emails", emails + qa_html) + convo
-            seq_html = ""
+        rows = [_action_row(a, l.timezone, now) for a in acts]
+        more = (f'<details class="fold-in"><summary>Show {len(rows) - 2} more</summary>'
+                f'<div class="card list">{"".join(rows[2:])}</div></details>') if len(rows) > 2 else ""
+        acts_html = ui.section("Actions", f'<div class="card list">{"".join(rows[:2])}</div>{more}',
+                               count=len(rows)) if rows else ""
+        if l.status == LeadStatus.READY:  # still needs a decision: the drafts come first
+            seq = ui.section("Review the emails", emails + qa_html)
+        elif copy.get("email_step_1"):
+            seq = ui.section("Email sequence", emails + qa_html, sub="The 3 emails and the LinkedIn note written for this lead.")
         else:
-            main = convo + next_html
+            seq = ""
+        main = seq + acts_html + convo
         body = (f'<a class="back" href="/leads">{ui.icon("arrow-left", 15)} All leads</a>{header}'
-                f'<div class="grid-2" style="margin-top:20px"><div>{main}{seq_html}{past_html}</div>'
+                f'<div class="grid-2" style="margin-top:20px"><div>{main}</div>'
                 f'<div>{details}{why}{timeline}</div></div>')
         return page(e, title=l.full_name or "Lead", active="leads", body=body, msg=msg, tone=tone)
 
