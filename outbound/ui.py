@@ -828,22 +828,37 @@ a.next:hover b{color:var(--brand)}
 .send-opt b{display:block} .send-opt small{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
 .send-when{margin-top:12px;width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;background:var(--panel);color:var(--text)}
 .send-when:disabled{opacity:.45}
-.msg{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:10px;background:var(--panel)}
+.convo{padding:14px}
+.msg{border:1px solid var(--line);border-radius:12px;margin-bottom:8px;background:var(--panel);overflow:hidden}
 .msg-out{border-left:4px solid var(--brand,#5b3df5)} .msg-in{border-left:4px solid #16a34a;background:var(--panel-2)}
-.msg-head{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px}
-.msg-body{white-space:pre-wrap;font-size:13.5px;color:var(--text-2);line-height:1.55;}
-.msg-subj{font-weight:600;font-size:14px;margin-bottom:8px;color:var(--text)}
-.msg-sig{white-space:pre-wrap;font-size:12.5px;color:var(--muted);margin-top:10px}
-.msg-foot{font-size:11.5px;color:var(--muted);margin-top:8px;padding-top:8px;border-top:1px dashed var(--line)}
-.msg-head .chip{margin-left:6px}
-.chip{display:inline-block;font-size:11px;padding:2px 8px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line);color:var(--muted)}
-.compose{margin-top:18px;padding:16px;border:1px solid var(--line);border-radius:14px;background:var(--panel-2)}
-.compose-title{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px;margin-bottom:10px}
+.msg summary{display:flex;align-items:center;gap:8px;padding:10px 14px;cursor:pointer;list-style:none;min-width:0}
+.msg summary::-webkit-details-marker{display:none}
+.msg summary::after{content:"\25BE";color:var(--muted);font-size:12px;order:5;transition:transform .15s}
+.msg:not([open]) summary::after{transform:rotate(-90deg)}
+.msg-who{font-weight:700;font-size:13.5px;white-space:nowrap}
+.msg-prev{flex:1;min-width:0;color:var(--muted);font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.msg[open] .msg-prev{visibility:hidden}
+.msg-time{font-size:12px;color:var(--muted);white-space:nowrap}
+.msg-subj{font-weight:600;font-size:13.5px;padding:0 14px 6px;color:var(--text)}
+.msg-body{white-space:pre-wrap;font-size:13.5px;color:var(--text-2);line-height:1.6;padding:0 14px 12px}
+.msg-sig{white-space:pre-wrap;font-size:12px;color:var(--muted);padding:0 14px 6px}
+.msg-foot{font-size:11.5px;color:var(--muted);padding:6px 14px 10px;margin:0 14px;border-top:1px dashed var(--line);padding-left:0}
+.chip{display:inline-block;font-size:11px;padding:2px 8px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.compose{margin-bottom:12px}
+.compose>summary{display:inline-flex;align-items:center;gap:8px;cursor:pointer;list-style:none}
+.compose>summary::-webkit-details-marker{display:none}
+.compose[open]>summary{margin-bottom:12px}
+.compose form{padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel-2)}
 .compose-to{font-size:13px;margin-bottom:12px;color:var(--text-2)} .compose-to span{color:var(--muted)}
 .compose-lbl{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:0 0 4px}
 .compose textarea{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;background:var(--panel);color:var(--text);resize:vertical}
 .compose-help{font-size:12px;color:var(--muted);margin:8px 0 12px;line-height:1.5}
 .compose-bar{display:flex;justify-content:flex-end}
+.fold{margin-top:16px}
+.fold>summary,.fold-in>summary{cursor:pointer;font-weight:600;font-size:14px;padding:10px 14px;border:1px solid var(--line);border-radius:12px;background:var(--panel);list-style:none}
+.fold>summary::-webkit-details-marker,.fold-in>summary::-webkit-details-marker{display:none}
+.fold[open]>summary{margin-bottom:10px}
+.fold-in>summary{font-size:12.5px;font-weight:500;color:var(--muted);padding:6px 10px;margin:6px 0}
 .msg-subject{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;font:inherit;background:var(--panel);color:var(--text)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 """

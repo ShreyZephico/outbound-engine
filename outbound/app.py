@@ -686,19 +686,31 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             why = (f'<div class="card card-pad" style="margin-top:16px"><h3 style="font-size:14px;margin-bottom:8px">'
                    f'{ui.icon("sparkles", 16)} Why Claude scored it {l.icp_score if l.icp_score is not None else "-"}/10</h3>'
                    f'<p class="small" style="margin:0;color:var(--text-2)">{E(l.icp_reasoning or "Not scored yet.")}</p></div>')
-            tl = "".join(f'<li><b>{E(a.event.replace("_", " "))}</b> <span class="muted">· {ui.ago(a.at, now)}</span>'
-                         f'{_audit_detail(a.detail)}</li>' for a in audit)
+            tl_items = [f'<li><b>{E(a.event.replace("_", " "))}</b> <span class="muted">· {ui.ago(a.at, now)}</span>'
+                        f'{_audit_detail(a.detail)}</li>' for a in audit]
+            tl = "".join(tl_items[:6])
+            if len(tl_items) > 6:
+                tl += (f'</ul><details class="fold-in"><summary>Show {len(tl_items) - 6} older</summary>'
+                       f'<ul class=timeline>{"".join(tl_items[6:])}</ul></details><ul class=timeline style="display:none">')
             timeline = (f'<div class="card card-pad" style="margin-top:16px"><h3 style="font-size:14px;margin-bottom:12px">'
                         f'Activity</h3>{"<ul class=timeline>" + tl + "</ul>" if tl else "<p class=muted>No activity yet.</p>"}</div>')
-            convo = _conversation(l, thread, tok, now)
+            convo = _conversation(l, thread, tok, now, reps)
+        live = [a for a in acts if a.status in ("pending", "running", "awaiting_approval")]
+        past = [a for a in acts if a not in live]
+        next_html = ui.section("Coming up", f'<div class="card list">{"".join(_action_row(a, l.timezone, now) for a in live)}</div>',
+                               count=len(live)) if live else ""
+        past_html = (f'<details class="fold"><summary>Earlier actions <span class="count">{len(past)}</span></summary>'
+                     f'<div class="card list">{"".join(_action_row(a, l.timezone, now) for a in past)}</div></details>') if past else ""
+        seq_html = (f'<details class="fold"><summary>The 3-email sequence, LinkedIn note and Claude\'s drafts</summary>'
+                    f'{emails}{qa_html}</details>') if copy.get("email_step_1") else ""
+        if l.status == LeadStatus.READY:  # still needs a decision: the drafts are the main content
+            main = ui.section("Review the emails", emails + qa_html) + convo
+            seq_html = ""
+        else:
+            main = convo + next_html
         body = (f'<a class="back" href="/leads">{ui.icon("arrow-left", 15)} All leads</a>{header}'
-                f'<div class="grid-2" style="margin-top:20px"><div>'
-                + convo
-                + ui.section("Email sequence", emails + qa_html)
-                + ui.section("Replies", rep_html, count=len(reps))
-                + (ui.section("Scheduled & approvals", f'<div class="card list">{act_html}</div>', count=len(acts),
-                              sub="What the engine will do next for this lead, and when.") if act_html else "")
-                + f'</div><div>{details}{why}{timeline}</div></div>')
+                f'<div class="grid-2" style="margin-top:20px"><div>{main}{seq_html}{past_html}</div>'
+                f'<div>{details}{why}{timeline}</div></div>')
         return page(e, title=l.full_name or "Lead", active="leads", body=body, msg=msg, tone=tone)
 
     @app.post("/leads/{lead_id}/push")
@@ -1246,10 +1258,12 @@ def _send_dialog(lead_id: int, hidden: str, tz: ZoneInfo, now: datetime) -> str:
             f'<button class="btn btn-primary">{ui.icon("send", 16)} Schedule</button></div></form></dialog>')
 
 
-def _conversation(l: Lead, thread: list[Message], tok: str, now: datetime) -> str:
-    """Every email to and from this lead, oldest first, plus a box to write one yourself."""
-    def _msg(m: Message) -> str:
-        body, sig, foot = m.text or "", "", ""
+def _conversation(l: Lead, thread: list[Message], tok: str, now: datetime, reps: list | None = None) -> str:
+    """The email thread with this lead as compact, collapsible messages, plus a closed box to write your own."""
+    intents = {(r.text or "").strip()[:60]: r for r in (reps or [])}
+
+    def _msg(m: Message, is_open: bool) -> str:
+        body, sig, foot = (m.text or "").strip(), "", ""
         if m.direction == "out":
             head, _, last = body.rpartition("\n\n")
             if last.startswith("If you'd rather not hear from me") and head:
@@ -1257,36 +1271,49 @@ def _conversation(l: Lead, thread: list[Message], tok: str, now: datetime) -> st
                 head, _, last = body.rpartition("\n\n")
                 if head and len(last.splitlines()) <= 4:
                     body, sig = head, last
-        who = "You" if m.direction == "out" else (l.first_name or "They")
-        tags = "".join(f'<span class="chip">{E(t)}</span>' for t in (
-            [f"Email {m.step} of 3"] if m.step else []) + (["Test, not sent"] if m.dry_run else []))
-        small = (f'<div class="msg-sig">{E(sig)}</div>' if sig else "") + (f'<div class="msg-foot">{E(foot)}</div>' if foot else "")
-        return (f'<div class="msg {"msg-out" if m.direction == "out" else "msg-in"}">'
-                f'<div class="msg-head"><div><b>{E(who)}</b> {tags}</div><span class="small muted">{ui.ago(m.at, now)}</span></div>'
+        mine = m.direction == "out"
+        who = "You" if mine else (l.first_name or "Lead")
+        tags = ""
+        if m.step:
+            tags += f'<span class="chip">Email {m.step} of 3</span>'
+        elif mine:
+            tags += '<span class="chip">Written by you</span>'
+        if m.dry_run:
+            tags += '<span class="chip">Test, not sent</span>'
+        rep = intents.get(body[:60])
+        if rep is not None and not mine:
+            tags += ui.intent_badge(rep.intent, rep.confidence)
+        prev = " ".join(body.split())[:110]
+        small = ""
+        if sig or foot:
+            small = f'<div class="msg-sig">{E(sig)}</div><div class="msg-foot">{E(foot)}</div>'
+        return (f'<details class="msg {"msg-out" if mine else "msg-in"}"{" open" if is_open else ""}>'
+                f'<summary><span class="msg-who">{E(who)}</span>{tags}'
+                f'<span class="msg-prev">{E(prev)}</span><span class="msg-time">{ui.ago(m.at, now)}</span></summary>'
                 f'<div class="msg-subj">{E(m.subject or "(no subject)")}</div>'
-                f'<div class="msg-body">{E(body.strip())}</div>{small}</div>')
+                f'<div class="msg-body">{E(body)}</div>{small}</details>')
 
-    items = "".join(_msg(m) for m in thread)
-    thread_html = items or '<p class="muted small" style="margin:0">No emails yet.</p>'
+    n = len(thread)
+    items = "".join(_msg(m, i >= n - 2) for i, m in enumerate(thread))
+    thread_html = items or '<p class="muted small" style="margin:0 0 4px">No emails yet.</p>'
     last = next((m.subject for m in reversed(thread) if m.subject), None) or (l.copy or {}).get("subject_line") or ""
     subject = last if last.lower().startswith("re:") or not last else "Re: " + last
     if l.status in (LeadStatus.DO_NOT_CONTACT, LeadStatus.BOUNCED):
-        form = (f'<div class="banner t-red">{ui.icon("alert")}<div>This lead opted out or bounced, so it cannot be emailed.</div></div>')
+        form = f'<div class="banner t-red">{ui.icon("alert")}<div>This lead opted out or bounced, so it cannot be emailed.</div></div>'
     else:
-        form = (f'<form method=post action="/leads/{l.id}/email" class="compose">{ui.csrf_input(tok)}'
-                f'<div class="compose-title">{ui.icon("send", 16)} Write an email</div>'
+        form = (f'<details class="compose"><summary class="btn btn-primary">{ui.icon("send", 16)} Write an email</summary>'
+                f'<form method=post action="/leads/{l.id}/email">{ui.csrf_input(tok)}'
                 f'<div class="compose-to"><span>To:</span> <b>{E(l.full_name or l.email)}</b> <span>&lt;{E(l.email)}&gt;</span></div>'
                 f'<label class="compose-lbl">Subject</label>'
                 f'<input name=subject value="{E(subject)}" class="msg-subject" placeholder="Subject">'
                 f'<label class="compose-lbl">Message</label>'
-                f'<textarea name=body id="manual-{l.id}" data-count="wc-{l.id}" style="min-height:160px" '
+                f'<textarea name=body id="manual-{l.id}" data-count="wc-{l.id}" style="min-height:140px" '
                 f'placeholder="Write your message, for example the meeting link..." required></textarea>'
                 f'<div class="compose-help">Your signature and the opt-out line are added automatically. '
-                f'Sending stops the automatic follow-ups, because you now own this conversation. <span id="wc-{l.id}"></span></div>'
+                f'Sending stops the automatic follow-ups. <span id="wc-{l.id}"></span></div>'
                 f'<div class="compose-bar"><button class="btn btn-primary" data-confirm="Send this email to {E(l.email)} now?">'
-                f'{ui.icon("send", 16)} Send email</button></div></form>')
-    return ui.section("Conversation", f'<div class="card card-pad">{thread_html}{form}</div>', count=len(thread),
-                      sub="Everything sent to and received from this person, and a box to write your own email.")
+                f'{ui.icon("send", 16)} Send email</button></div></form></details>')
+    return ui.section("Conversation", f'<div class="card card-pad convo">{form}{thread_html}</div>', count=n)
 
 
 def _push_reject_forms(lead_id: int, tok: str, nxt: str, tz: ZoneInfo, now: datetime) -> str:
