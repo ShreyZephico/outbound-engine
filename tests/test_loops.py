@@ -372,6 +372,14 @@ def test_allow_test_emails_overrides_suppressed_domain_only_for_listed_address(e
     assert b not in sent_to and sent_to <= {a}
 
 
+def test_demo_addresses_are_never_emailed_in_live_mode(eng):
+    run_sourcing(eng, limit=2)  # mock data uses *.example addresses
+    eng.s.mock_mode = False
+    eng.clock[0] += timedelta(hours=26)
+    results = run_due_actions(eng, limit=50)
+    assert set(results) == {"cancelled"} and eng.mail.sent == []
+
+
 def test_unsubscribe_link_token(eng):
     from outbound.loops.sending import unsub_email_from_token, unsub_token
     t = unsub_token(eng, "Bob@X.com")

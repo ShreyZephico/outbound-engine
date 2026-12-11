@@ -18,6 +18,7 @@ from ..timing import add_business_days, lead_tz, schedule_on_date, schedule_repl
 log = logging.getLogger("outbound.sending")
 
 SEQ = "seq_email"
+_RESERVED_TLDS = {"example", "test", "invalid", "localhost"}  # demo data from mock mode; can only bounce
 STEPS = 3
 
 
@@ -152,6 +153,9 @@ def run_sequence_action(eng: Engine, aid: int) -> str:
         suppressed = suppressed and email not in {x.strip().lower() for x in eng.s.allow_test_emails.split(",")}
     tz = lead_tz(tzname, eng.s.default_timezone)
 
+    if not eng.s.mock_mode and email.rsplit(".", 1)[-1] in _RESERVED_TLDS:
+        _end(eng, aid, "cancelled", "demo address (.example/.test/.invalid): never emailed in live mode")
+        return "cancelled"
     if status != LeadStatus.QUEUED or suppressed:
         _end(eng, aid, "cancelled", "lead replied, opted out or is no longer in the sequence")
         return "cancelled"
