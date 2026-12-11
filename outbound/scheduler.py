@@ -12,6 +12,7 @@ from typing import Callable
 from .engine import Engine
 from .loops.guardrails import run_guardrails
 from .loops.inbox import poll_inbox
+from .loops.reminders import run_reminders
 from .loops.replies import process_pending_events, run_due_actions
 from .loops.sourcing import run_sourcing
 
@@ -82,3 +83,4 @@ class Scheduler:
                 log.warning("inbox poll failed: %s", e)
         process_pending_events(self.eng)
         run_due_actions(self.eng)
+        run_reminders(self.eng)

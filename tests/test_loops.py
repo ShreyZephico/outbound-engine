@@ -388,3 +388,46 @@ def test_unsubscribe_link_token(eng):
     t = unsub_token(eng, "Bob@X.com")
     assert unsub_email_from_token(eng, t) == "bob@x.com"
     assert unsub_email_from_token(eng, t[:-2] + "zz") is None and unsub_email_from_token(eng, "garbage") is None
+
+
+# ------------------------------------------------------------------ Slack visibility
+def test_slack_sees_every_step_of_the_sequence(eng):
+    run_sourcing(eng, limit=1)
+    assert any("Sequence started" in n and "Email 1 goes out" in n for n in eng.notify.sent)
+    _run_until(eng, lambda: len(eng.mail.sent) == 3)
+    msgs = "\n".join(eng.notify.sent)
+    assert "Email 1 of 3 sent" in msgs and "Email 2 is scheduled for" in msgs
+    assert "Email 2 of 3 sent" in msgs and "Email 3 of 3 sent" in msgs and "last email of the sequence" in msgs
+
+
+def test_slack_reminders_heads_up_nudge_and_morning_digest(eng):
+    from outbound.loops.reminders import run_reminders
+    eng.s.auto_reply_enabled = False
+    sourced(eng, limit=2)
+    a_email, b_email = [l.email for l in queued(eng)]
+    # a follow-up scheduled well ahead gets exactly one heads-up shortly before it is due
+    with eng.db.session() as s:
+        lid = s.scalar(select(Lead.id).where(Lead.email == a_email))
+        act = ScheduledAction(kind=SEQ, lead_id=lid, run_at=eng.now() + timedelta(hours=5), status="pending",
+                              payload={"step": 2}, created_at=eng.now())
+        s.add(act)
+    eng.clock[0] += timedelta(hours=4, minutes=40)
+    assert run_reminders(eng)["heads_up"] == 1
+    assert any("Reminder: Email 2" in n for n in eng.notify.sent)
+    assert run_reminders(eng)["heads_up"] == 0          # never twice
+    # an email created for 10 minutes from now needs no separate reminder (the 'scheduled' note already told you)
+    with eng.db.session() as s:
+        s.add(ScheduledAction(kind=SEQ, lead_id=lid, run_at=eng.now() + timedelta(minutes=10), status="pending",
+                              payload={"step": 3}, created_at=eng.now()))
+    assert run_reminders(eng)["heads_up"] == 0
+    # a draft that waits too long for approval is nudged once
+    reply(eng, b_email, "Does it integrate with HubSpot?")
+    eng.clock[0] += timedelta(hours=eng.s.approval_nag_hours + 1)
+    assert run_reminders(eng)["approval_nudges"] == 1 and run_reminders(eng)["approval_nudges"] == 0
+    assert any("Still waiting for your approval" in n for n in eng.notify.sent)
+    # one digest per day, from the digest time on (clock is IST + 5:30)
+    eng.clock[0] = datetime(2026, 12, 9, 3, 0)   # 8:30 AM IST: too early
+    assert run_reminders(eng)["digest"] == 0
+    eng.clock[0] = datetime(2026, 12, 9, 3, 31)  # 9:01 AM IST
+    assert run_reminders(eng)["digest"] == 1 and run_reminders(eng)["digest"] == 0
+    assert any("Good morning" in n and "waiting for your approval" in n for n in eng.notify.sent)

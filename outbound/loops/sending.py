@@ -42,6 +42,13 @@ def unsub_email_from_token(eng: Engine, token: str) -> str | None:
     return email if hmac.compare_digest(unsub_token(eng, email).rsplit(".", 1)[1], sig) else None
 
 
+def when_text(eng: Engine, dt) -> str:
+    """Plain-text 'Fri 11 Dec, 12:40 PM IST' for Slack and messages (naive UTC in, schedule timezone out)."""
+    from ..ui import tz_label
+    local = dt.replace(tzinfo=timezone.utc).astimezone(eng.s.tz)
+    return f"{local:%a} {local.day} {local:%b}, {local.strftime('%I:%M %p').lstrip('0')} {tz_label(eng.s.schedule_timezone)}"
+
+
 def signature(eng: Engine) -> str:
     o = eng.s.offer
     role = ", ".join(x for x in [o.get("sender_role"), o.get("company_name")] if x)
@@ -109,15 +116,27 @@ def queue_lead(eng: Engine, lead_id: int, send_at=None) -> int:
             raise RuntimeError(f"lead {lead_id} is {lead.status}, not READY")
         tz = lead_tz(lead.timezone, eng.s.default_timezone)
         run_at = send_at or schedule_reply(eng.now(), tz, (5, 90), eng.s.business_hours, eng.rng)
-        a = ScheduledAction(kind=SEQ, lead_id=lead.id, run_at=run_at, status="pending",
+        a = ScheduledAction(created_at=eng.now(), kind=SEQ, lead_id=lead.id, run_at=run_at, status="pending",
                             payload={"step": 1, "exact": True} if send_at else {"step": 1})
         s.add(a)
         lead.status = LeadStatus.QUEUED
         lead.pushed_at = eng.now()
         s.flush()
-        aid = a.id
+        aid, who = a.id, f"{lead.full_name or lead.email} <{lead.email}>"
     eng.db.audit("queued", lead_id, first_email_at=run_at.isoformat(), chosen_by_user=bool(send_at))
+    _say(eng, f"{_mode(eng)}:calendar: Sequence started for {who}. Email 1 goes out {when_text(eng, run_at)}.")
     return aid
+
+
+def _mode(eng: Engine) -> str:
+    return "[TEST MODE, nothing is really sent] " if eng.s.dry_run else ""
+
+
+def _say(eng: Engine, text: str) -> None:
+    try:
+        eng.notify.send(text)
+    except Exception as e:  # a Slack problem must never block or repeat an email
+        log.warning("notification failed: %s", e)
 
 
 def _reschedule(eng: Engine, aid: int, run_at, why: str) -> None:
@@ -192,15 +211,21 @@ def run_sequence_action(eng: Engine, aid: int) -> str:
             eng.db.kv_set("first_send_date", eng.now().date().isoformat())
         with eng.db.session() as s:
             lead = s.get(Lead, lead_id)
+            who = f"{lead.full_name or lead.email} <{lead.email}>"
+            due = None
             if lead.company:
                 lead.company.last_contacted_at = eng.now()
             if step < STEPS:
                 gap = eng.s.sequence_delays_days[step - 1]
                 due = schedule_on_date(add_business_days(eng.now().date(), gap), tz, eng.s.business_hours, eng.rng)
-                s.add(ScheduledAction(kind=SEQ, lead_id=lead_id, run_at=due, status="pending",
+                s.add(ScheduledAction(created_at=eng.now(), kind=SEQ, lead_id=lead_id, run_at=due, status="pending",
                                       payload={"step": step + 1}))
         _end(eng, aid, "done", payload={**payload, "dry_run": eng.s.dry_run, "provider_id": pid})
         eng.db.audit("email_sent", lead_id, step=step, dry_run=eng.s.dry_run)
+        nxt = (f"Email {step + 1} is scheduled for {when_text(eng, due)}." if due
+               else "That was the last email of the sequence.")
+        _say(eng, f"{_mode(eng)}:outbox_tray: Email {step} of {STEPS} {'planned' if eng.s.dry_run else 'sent'} to {who}"
+                  f" (subject: {subject}). {nxt}")
         return "sent"
     except Exception as e:
         log.exception("sequence email %s failed: %s", aid, e)

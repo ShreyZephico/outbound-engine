@@ -14,7 +14,7 @@ from ..db import InboundEvent, Lead, LeadStatus, Reply, ScheduledAction, Suppres
 from ..engine import Engine
 from ..textutil import strip_quoted
 from ..timing import add_business_days, lead_tz, parse_date, schedule_on_date, schedule_reply
-from .sending import SEQ, compose, record_message, run_sequence_action, thread_for
+from .sending import SEQ, compose, record_message, run_sequence_action, thread_for, when_text
 
 log = logging.getLogger("outbound.replies")
 
@@ -191,7 +191,7 @@ def _schedule_reengage(eng: Engine, c: dict, on: date, reason: str) -> int:
     with eng.db.session() as s:
         lead = s.get(Lead, c["lead_id"])
         tz = lead_tz(lead.timezone, eng.s.default_timezone)
-        a = ScheduledAction(kind="reengage", lead_id=lead.id, run_at=schedule_on_date(on, tz, eng.s.business_hours, eng.rng),
+        a = ScheduledAction(created_at=eng.now(), kind="reengage", lead_id=lead.id, run_at=schedule_on_date(on, tz, eng.s.business_hours, eng.rng),
                             status="pending", payload={
                                 "reason": reason, "reply_to": c["reply"]["email_id"],
                                 "subject": _re(c["reply"]["subject"] or (lead.copy or {}).get("subject_line"))})
@@ -222,7 +222,7 @@ def _route_not_now(eng: Engine, c: dict) -> str:
 def _create_approval(eng: Engine, c: dict, body: str, *, kind_note: str, flags: list[str] | None = None) -> int:
     with eng.db.session() as s:
         lead = s.get(Lead, c["lead_id"])
-        a = ScheduledAction(kind="send_reply", lead_id=lead.id, run_at=eng.now(), status="awaiting_approval",
+        a = ScheduledAction(created_at=eng.now(), kind="send_reply", lead_id=lead.id, run_at=eng.now(), status="awaiting_approval",
                             payload={"body": body, "note": kind_note, "flags": flags or [],
                                      "reply_to": c["reply"]["email_id"],
                                      "subject": _re(c["reply"]["subject"])})
@@ -258,11 +258,13 @@ def _route_info(eng: Engine, c: dict) -> str:
             lead = s.get(Lead, c["lead_id"])
             tz = lead_tz(lead.timezone, eng.s.default_timezone)
             run_at = schedule_reply(eng.now(), tz, eng.s.reply_delay_minutes, eng.s.business_hours, eng.rng)
-            s.add(ScheduledAction(kind="send_reply", lead_id=lead.id, run_at=run_at, status="pending",
+            s.add(ScheduledAction(created_at=eng.now(), kind="send_reply", lead_id=lead.id, run_at=run_at, status="pending",
                                   payload={"body": draft.reply_body, "note": "auto info reply",
                                            "kb_facts": draft.kb_facts_used, "reply_to": r["email_id"],
                                            "subject": _re(r["subject"])}))
             lead.status = LeadStatus.INFO_REPLY_PENDING
+        eng.notify.send(f"{c['name']} asked: {'; '.join(cls.questions) or r['text'][:200]}\n"
+                        f"An answer from the knowledge base is scheduled for {when_text(eng, run_at)}.")
         return "INFO_REQUEST:scheduled"
     aid = _create_approval(eng, c, draft.reply_body, kind_note="info request")
     _set_status(eng, c["lead_id"], LeadStatus.INFO_REPLY_PENDING)
