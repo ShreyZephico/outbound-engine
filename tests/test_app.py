@@ -216,6 +216,9 @@ def test_start_emailing_asks_for_a_time_and_sends_exactly_then(eng):
         # Sunday 3:00 AM India time: far outside business hours, but it is what the person asked for
         r = c.post(url, auth=AUTH, data={"csrf": tok, "when": "at", "send_at": "2026-12-06T03:00"}, follow_redirects=False)
         assert r.status_code == 303
+        flash = c.get(r.headers["location"], auth=AUTH).text
+        assert "Email 1 will go out Sun 6 Dec, 3:00 AM IST." in flash and "&lt;time" not in flash  # plain, readable text
+        assert "Inbox checked" in c.get("/system", auth=AUTH).text and "&lt;time" not in c.get("/system", auth=AUTH).text
     with eng.db.session() as s:
         a = s.scalar(select(ScheduledAction).where(ScheduledAction.kind == "seq_email"))
         assert a.run_at == datetime(2026, 12, 5, 21, 30) and a.payload == {"step": 1, "exact": True}  # IST -> UTC

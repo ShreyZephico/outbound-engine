@@ -717,12 +717,13 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         if not e.s.mock_mode and not (e.s.zoho_refresh_token and e.s.zoho_from_email):
             return back(dest, "Can't start emailing yet: connect Zoho Mail in .env first (see README).", "red")
         try:
-            push_lead(e, lead_id, chosen)
+            aid = push_lead(e, lead_id, chosen)
         except Exception as ex:  # surface API/state errors to the user instead of a 500
             log.exception("push failed")
             return back(dest, f"Push failed: {ex}", "red")
-        when_txt = (f"on {ui.ago(chosen, e.now())} IST" if chosen else "in the prospect's business hours")
-        return back(dest, f"Email sequence scheduled. Email 1 will go out {when_txt}." + (" (test mode: nothing is really sent)" if e.s.dry_run else ""))
+        with e.db.session() as s:
+            first_at = s.get(ScheduledAction, aid).run_at
+        return back(dest, f"Email sequence scheduled. Email 1 will go out {ui.ago_text(first_at, e.now())} IST." + (" (test mode: nothing is really sent)" if e.s.dry_run else ""))
 
     @app.post("/leads/{lead_id}/reject")
     def reject_lead(lead_id: int, csrf: str = Form(""), next: str = Form(""), e: Engine = Depends(admin)):

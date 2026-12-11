@@ -223,9 +223,8 @@ def hours12(rng: tuple[int, int]) -> str:
     return f"{clock12(f'{rng[0]}:00')} - {clock12(f'{rng[1]}:00')}"
 
 
-def ago(dt: datetime | None, now: datetime) -> str:
-    """Naive-UTC -> exact IST clock time in AM/PM ('today, 11:34 AM', 'yesterday, 9:10 PM',
-    'Sat 5 Dec, 3:20 PM'); hover shows how long ago."""
+def ago_text(dt: datetime | None, now: datetime) -> str:
+    """Plain text (safe for messages and escaped fields): 'today, 11:34 AM', 'Sat 5 Dec, 3:20 PM'."""
     if not dt:
         return "-"
     z = _zone(VIEWER_TZ)
@@ -243,8 +242,15 @@ def ago(dt: datetime | None, now: datetime) -> str:
         day = f"{local:%a} {local.day} {local:%b}"
     else:
         day = f"{local.day} {local:%b %Y}"
+    return f"{day}, {t}"
+
+
+def ago(dt: datetime | None, now: datetime) -> str:
+    """Same as ago_text, wrapped in a <time> tag whose hover shows how long ago / how far away (HTML)."""
+    if not dt:
+        return "-"
     rel_txt = rel(dt, now).split(">", 1)[1].rsplit("<", 1)[0]
-    return f'<time title="{rel_txt} · {tz_label(VIEWER_TZ)}">{day}, {t}</time>'
+    return f'<time title="{rel_txt} · {tz_label(VIEWER_TZ)}">{ago_text(dt, now)}</time>'
 
 
 def rel(dt: datetime | None, now: datetime) -> str:
