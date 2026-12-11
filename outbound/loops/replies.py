@@ -96,6 +96,7 @@ def _mark_bad_address(eng: Engine, p: dict, status: str, reason: str) -> str:
         if not s.scalar(select(Suppression).where(Suppression.value == email)):
             s.add(Suppression(value=email, kind="email", reason=reason))
     eng.db.audit(reason, lead.id if lead else None, email=email)
+    eng.notify.send(f"{email} {reason}: removed from the sequence and suppressed.")
     return "done"
 
 
@@ -181,6 +182,8 @@ def _route_hard_no(eng: Engine, c: dict) -> str:
         if not s.scalar(select(Suppression).where(Suppression.value == c["email"])):
             s.add(Suppression(value=c["email"], kind="email", reason="hard no"))
     _set_status(eng, c["lead_id"], LeadStatus.DO_NOT_CONTACT, lock=True)
+    eng.notify.send(f"{c['name']} opted out. The sequence is stopped and they will never be emailed again.\n"
+                    f"> {c['reply']['text'][:300]}")
     return "HARD_NO"
 
 
@@ -202,6 +205,8 @@ def _route_ooo(eng: Engine, c: dict) -> str:
     resume = add_business_days(max(back, eng.now().date()), 1)
     _schedule_reengage(eng, c, resume, f"out of office until {back.isoformat()}")
     _set_status(eng, c["lead_id"], LeadStatus.OOO)
+    eng.notify.send(f"{c['name']} is out of office until {back.isoformat()}; the sequence is paused and a follow-up "
+                    f"is scheduled for {resume.isoformat()}.")
     return "OUT_OF_OFFICE"
 
 

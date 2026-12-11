@@ -85,10 +85,12 @@ def test_reply_routing_end_to_end(eng):
     e = [l.email for l in q]
     reply(eng, e[0], "Please unsubscribe me.")
     assert lead(eng, e[0]).status == LeadStatus.DO_NOT_CONTACT
+    assert any("opted out" in n for n in eng.notify.sent)  # visible in Slack, not only in the app
     with eng.db.session() as s:
         assert s.scalar(select(Suppression).where(Suppression.value == e[0]))
     reply(eng, e[1], "I am out of office until 2026-12-14.")
     assert lead(eng, e[1]).status == LeadStatus.OOO
+    assert any("out of office" in n for n in eng.notify.sent)
     reply(eng, e[2], "Does it integrate with HubSpot? How long is setup?")
     assert lead(eng, e[2]).status == LeadStatus.INFO_REPLY_PENDING
     reply(eng, e[3], "Let's talk - can we book a call Friday?")
@@ -162,6 +164,7 @@ def test_bounce_event_suppresses(eng):
     ev, _ = ingest_event(eng, {"event_type": "email_bounced", "lead_email": e, "email_id": "b1"})
     process_event(eng, ev)
     assert lead(eng, e).status == LeadStatus.BOUNCED
+    assert any("bounced" in n for n in eng.notify.sent)
     with eng.db.session() as s:
         assert s.scalar(select(Suppression).where(Suppression.value == e))
 
