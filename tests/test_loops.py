@@ -431,3 +431,25 @@ def test_slack_reminders_heads_up_nudge_and_morning_digest(eng):
     eng.clock[0] = datetime(2026, 12, 9, 3, 31)  # 9:01 AM IST
     assert run_reminders(eng)["digest"] == 1 and run_reminders(eng)["digest"] == 0
     assert any("Good morning" in n and "waiting for your approval" in n for n in eng.notify.sent)
+
+
+def test_as_soon_as_possible_means_now_inside_working_hours_else_next_morning(eng):
+    from outbound.loops.sending import queue_lead
+    run_sourcing(eng, limit=2)
+    with eng.db.session() as s:
+        ids = s.scalars(select(Lead.id).order_by(Lead.id).limit(2)).all()
+        for i in ids:
+            l = s.get(Lead, i)
+            l.status, l.timezone = LeadStatus.READY, "America/New_York"
+        for a in s.scalars(select(ScheduledAction)):
+            a.status = "cancelled"
+    # Wednesday 10:00 in New York: inside 9-17, so it goes out immediately (next scheduler tick)
+    a1 = queue_lead(eng, ids[0])
+    # Wednesday 20:00 in New York: outside working hours, so it waits for the next morning
+    eng.clock[0] = datetime(2026, 12, 3, 1, 0)
+    a2 = queue_lead(eng, ids[1])
+    with eng.db.session() as s:
+        r1, r2 = s.get(ScheduledAction, a1).run_at, s.get(ScheduledAction, a2).run_at
+    assert r1 == datetime(2026, 12, 2, 15, 0)
+    assert r2 > datetime(2026, 12, 3, 13, 59)  # Thursday 9:00 New York is 14:00 UTC, plus a little jitter
+    assert eng.clock[0] < r2

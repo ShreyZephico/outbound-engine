@@ -109,13 +109,13 @@ def record_message(eng: Engine, lead_id: int, direction: str, subject: str | Non
 # ------------------------------------------------------------------ queueing
 def queue_lead(eng: Engine, lead_id: int, send_at=None) -> int:
     """Put a READY lead into the sequence. Email 1 goes out at `send_at` (naive UTC, chosen by a person) or,
-    when none is given, at the next business-hours slot for the prospect."""
+    when none is given, right now if it is inside the prospect's working hours, else when their day starts."""
     with eng.db.session() as s:
         lead = s.get(Lead, lead_id)
         if lead.status != LeadStatus.READY:
             raise RuntimeError(f"lead {lead_id} is {lead.status}, not READY")
         tz = lead_tz(lead.timezone, eng.s.default_timezone)
-        run_at = send_at or schedule_reply(eng.now(), tz, (5, 90), eng.s.business_hours, eng.rng)
+        run_at = send_at or schedule_reply(eng.now(), tz, (0, 0), eng.s.business_hours, eng.rng)  # now, or when their day starts
         a = ScheduledAction(created_at=eng.now(), kind=SEQ, lead_id=lead.id, run_at=run_at, status="pending",
                             payload={"step": 1, "exact": True} if send_at else {"step": 1})
         s.add(a)
