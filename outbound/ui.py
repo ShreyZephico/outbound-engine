@@ -359,7 +359,7 @@ def layout(*, title: str, active: str, body: str, company: str, mode: dict, coun
     live = not mode.get("dry_run")
     mode_html = (
         f'<div class="mode {"live" if live else "safe"}">{icon("shield", 16)}<div>'
-        f'<b>{"LIVE" if live else "Dry run"}</b><span>{"Leads are pushed automatically" if live else "Nothing is sent automatically"}</span></div></div>'
+        f'<b>{"LIVE" if live else "Dry run"}</b><span>{"Emails are really sent" if live else "Nothing is sent automatically"}</span></div></div>'
         f'<div class="mode-row"><span>Auto-reply</span>{chip("On" if mode.get("auto_reply") else "Approval", "green" if mode.get("auto_reply") else "blue")}</div>'
         f'<div class="mode-row"><span>Data</span>{chip("Mock" if mode.get("mock") else "Live APIs", "amber" if mode.get("mock") else "green")}</div>')
     breaker = mode.get("breaker")
@@ -831,7 +831,19 @@ a.next:hover b{color:var(--brand)}
 .msg{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:10px;background:var(--panel)}
 .msg-out{border-left:4px solid var(--brand,#5b3df5)} .msg-in{border-left:4px solid #16a34a;background:var(--panel-2)}
 .msg-head{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px}
-.msg-body{white-space:pre-wrap;font-size:13.5px;color:var(--text-2);line-height:1.55;max-height:220px;overflow:auto}
+.msg-body{white-space:pre-wrap;font-size:13.5px;color:var(--text-2);line-height:1.55;}
+.msg-subj{font-weight:600;font-size:14px;margin-bottom:8px;color:var(--text)}
+.msg-sig{white-space:pre-wrap;font-size:12.5px;color:var(--muted);margin-top:10px}
+.msg-foot{font-size:11.5px;color:var(--muted);margin-top:8px;padding-top:8px;border-top:1px dashed var(--line)}
+.msg-head .chip{margin-left:6px}
+.chip{display:inline-block;font-size:11px;padding:2px 8px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line);color:var(--muted)}
+.compose{margin-top:18px;padding:16px;border:1px solid var(--line);border-radius:14px;background:var(--panel-2)}
+.compose-title{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px;margin-bottom:10px}
+.compose-to{font-size:13px;margin-bottom:12px;color:var(--text-2)} .compose-to span{color:var(--muted)}
+.compose-lbl{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:0 0 4px}
+.compose textarea{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;background:var(--panel);color:var(--text);resize:vertical}
+.compose-help{font-size:12px;color:var(--muted);margin:8px 0 12px;line-height:1.5}
+.compose-bar{display:flex;justify-content:flex-end}
 .msg-subject{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;font:inherit;background:var(--panel);color:var(--text)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 """

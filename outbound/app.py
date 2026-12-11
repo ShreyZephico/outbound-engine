@@ -965,7 +965,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             return ui.chip(on if v else off, on_tone if v else off_tone)
 
         switches = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("shield", 16)} Safety switches</h3>'
-                    f'<dl class="kv"><dt>Sending</dt><dd>{onoff(not sset.dry_run, "Live: auto-push", "Dry run", "green", "blue")}</dd>'
+                    f'<dl class="kv"><dt>Sending</dt><dd>{onoff(not sset.dry_run, "Live: emails are sent", "Dry run", "green", "blue")}</dd>'
                     f'<dt>Auto-reply</dt><dd>{onoff(sset.auto_reply_enabled, "On", "Needs approval", "green", "blue")}</dd>'
                     f'<dt>Data sources</dt><dd>{onoff(not sset.mock_mode, "Live APIs", "Mock data", "green", "amber")}</dd>'
                     f'<dt>Circuit breaker</dt><dd>{ui.chip("OPEN: " + breaker.get("reason", ""), "red") if breaker else ui.chip("Closed (healthy)", "green")}</dd></dl>'
@@ -1248,26 +1248,42 @@ def _send_dialog(lead_id: int, hidden: str, tz: ZoneInfo, now: datetime) -> str:
 
 def _conversation(l: Lead, thread: list[Message], tok: str, now: datetime) -> str:
     """Every email to and from this lead, oldest first, plus a box to write one yourself."""
-    items = "".join(
-        f'<div class="msg {"msg-out" if m.direction == "out" else "msg-in"}">'
-        f'<div class="msg-head"><b>{"You" if m.direction == "out" else E(l.first_name or "They")}</b>'
-        f'<span class="small muted">{E(m.subject or "")} · {ui.ago(m.at, now)}'
-        f'{" · email " + str(m.step) + " of 3" if m.step else ""}{" · TEST, not sent" if m.dry_run else ""}</span></div>'
-        f'<div class="msg-body">{E(m.text)}</div></div>' for m in thread)
+    def _msg(m: Message) -> str:
+        body, sig, foot = m.text or "", "", ""
+        if m.direction == "out":
+            head, _, last = body.rpartition("\n\n")
+            if last.startswith("If you'd rather not hear from me") and head:
+                body, foot = head, last
+                head, _, last = body.rpartition("\n\n")
+                if head and len(last.splitlines()) <= 4:
+                    body, sig = head, last
+        who = "You" if m.direction == "out" else (l.first_name or "They")
+        tags = "".join(f'<span class="chip">{E(t)}</span>' for t in (
+            [f"Email {m.step} of 3"] if m.step else []) + (["Test, not sent"] if m.dry_run else []))
+        small = (f'<div class="msg-sig">{E(sig)}</div>' if sig else "") + (f'<div class="msg-foot">{E(foot)}</div>' if foot else "")
+        return (f'<div class="msg {"msg-out" if m.direction == "out" else "msg-in"}">'
+                f'<div class="msg-head"><div><b>{E(who)}</b> {tags}</div><span class="small muted">{ui.ago(m.at, now)}</span></div>'
+                f'<div class="msg-subj">{E(m.subject or "(no subject)")}</div>'
+                f'<div class="msg-body">{E(body.strip())}</div>{small}</div>')
+
+    items = "".join(_msg(m) for m in thread)
     thread_html = items or '<p class="muted small" style="margin:0">No emails yet.</p>'
     last = next((m.subject for m in reversed(thread) if m.subject), None) or (l.copy or {}).get("subject_line") or ""
     subject = last if last.lower().startswith("re:") or not last else "Re: " + last
     if l.status in (LeadStatus.DO_NOT_CONTACT, LeadStatus.BOUNCED):
         form = (f'<div class="banner t-red">{ui.icon("alert")}<div>This lead opted out or bounced, so it cannot be emailed.</div></div>')
     else:
-        form = (f'<form method=post action="/leads/{l.id}/email" class="editor" style="margin-top:14px">{ui.csrf_input(tok)}'
-                f'<div class="field">Write an email to {E(l.full_name or l.email)} &lt;{E(l.email)}&gt;</div>'
+        form = (f'<form method=post action="/leads/{l.id}/email" class="compose">{ui.csrf_input(tok)}'
+                f'<div class="compose-title">{ui.icon("send", 16)} Write an email</div>'
+                f'<div class="compose-to"><span>To:</span> <b>{E(l.full_name or l.email)}</b> <span>&lt;{E(l.email)}&gt;</span></div>'
+                f'<label class="compose-lbl">Subject</label>'
                 f'<input name=subject value="{E(subject)}" class="msg-subject" placeholder="Subject">'
-                f'<textarea name=body id="manual-{l.id}" data-count="wc-{l.id}" style="min-height:150px" '
+                f'<label class="compose-lbl">Message</label>'
+                f'<textarea name=body id="manual-{l.id}" data-count="wc-{l.id}" style="min-height:160px" '
                 f'placeholder="Write your message, for example the meeting link..." required></textarea>'
-                f'<div class="editor-bar"><span class="small muted"><span id="wc-{l.id}"></span> Your signature and the opt-out '
-                f'line are added automatically. Sending stops the automatic sequence: you own this conversation.</span>'
-                f'<button class="btn btn-primary" data-confirm="Send this email to {E(l.email)} now?">'
+                f'<div class="compose-help">Your signature and the opt-out line are added automatically. '
+                f'Sending stops the automatic follow-ups, because you now own this conversation. <span id="wc-{l.id}"></span></div>'
+                f'<div class="compose-bar"><button class="btn btn-primary" data-confirm="Send this email to {E(l.email)} now?">'
                 f'{ui.icon("send", 16)} Send email</button></div></form>')
     return ui.section("Conversation", f'<div class="card card-pad">{thread_html}{form}</div>', count=len(thread),
                       sub="Everything sent to and received from this person, and a box to write your own email.")
@@ -1416,8 +1432,15 @@ _TONE_VAR = {"green": "--green", "blue": "--blue", "indigo": "--indigo", "violet
 def _audit_detail(d: dict | None) -> str:
     if not d:
         return ""
-    keep = {k: v for k, v in d.items() if v not in (None, "", [], {}) and k not in ("lead_id",)}
-    if not keep:
-        return ""
-    txt = " · ".join(f"{k.replace('_', ' ')}: {v}" for k, v in list(keep.items())[:4])
-    return f'<div class="muted">{E(txt[:220])}</div>'
+    skip = {"lead_id", "action", "dry_run", "chosen_by_user", "provider_id"}
+    parts = []
+    for k, v in d.items():
+        if k in skip or v in (None, "", [], {}, False):
+            continue
+        if isinstance(v, str) and len(v) >= 16 and v[4:5] == "-" and "T" in v:
+            try:
+                v = f"{ui.when(datetime.fromisoformat(v).replace(tzinfo=None), ui.VIEWER_TZ)} {ui.tz_label(ui.VIEWER_TZ)}"
+            except ValueError:
+                pass
+        parts.append(f"{k.replace('_', ' ').capitalize()}: {v}")
+    return f'<div class="muted small">{E(" · ".join(parts[:4])[:220])}</div>' if parts else ""

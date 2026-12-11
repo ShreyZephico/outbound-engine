@@ -249,7 +249,7 @@ def test_write_an_email_from_the_lead_page(eng):
     inbound(eng, email, "Yes let's connect on Monday, please share the google meet link")
     with client(eng) as c:
         page = c.get(f"/leads/{lid}", auth=AUTH).text
-        assert "Write an email to" in page and "Conversation" in page and "google meet link" in page
+        assert "Write an email" in page and "Conversation" in page and "google meet link" in page
         tok = re.search(r"name=csrf value='([0-9a-f]+)'", page).group(1)
         url = f"/leads/{lid}/email"
         assert c.post(url, auth=AUTH, data={"csrf": "bad", "subject": "s", "body": "x"}).status_code == 403
