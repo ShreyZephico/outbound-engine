@@ -812,10 +812,24 @@ a.next:hover b{color:var(--brand)}
 .login-err{display:flex;gap:8px;align-items:center;padding:10px 12px;border-radius:10px;background:var(--red-bg);color:var(--red-ink);font-size:13px;font-weight:500}
 .login-foot{display:flex;gap:6px;align-items:center;margin-top:4px}
 @media (max-width:760px){.login-wrap{grid-template-columns:1fr}.login-side{padding:28px}.login-side ul{display:none}.login-side h1{font-size:20px}.login-card{padding:28px}}
+
+.send-dlg{border:1px solid var(--line);border-radius:16px;padding:26px 28px;background:var(--panel);color:var(--text);width:min(460px,92vw);box-shadow:0 24px 70px rgba(0,0,0,.35)}
+.send-dlg::backdrop{background:rgba(15,23,42,.55)}
+.send-dlg h3{margin:0 0 4px;font-size:18px}
+.send-opt{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-top:12px;cursor:pointer}
+.send-opt:has(input:checked){border-color:var(--brand,#5b3df5);background:var(--panel-2)}
+.send-opt input{margin-top:4px}
+.send-opt b{display:block} .send-opt small{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
+.send-when{margin-top:12px;width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;background:var(--panel);color:var(--text)}
+.send-when:disabled{opacity:.45}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 """
 
 JS = r"""
+document.addEventListener('click',function(e){var o=e.target.closest('[data-open]');if(o){var d=document.getElementById(o.dataset.open);if(d&&d.showModal)d.showModal();return}
+  if(e.target.closest('[data-close]')){var dl=e.target.closest('dialog');if(dl)dl.close()}
+  else if(e.target.tagName==='DIALOG'){e.target.close()}});
+document.addEventListener('change',function(e){if(e.target.name==='when'){var f=e.target.form,t=f.querySelector('.send-when');t.disabled=e.target.value!=='at';if(!t.disabled)t.focus()}});
 document.addEventListener('submit',function(e){var m=e.submitter&&e.submitter.dataset.confirm;if(m&&!confirm(m)){e.preventDefault()}});
 document.addEventListener('click',function(e){var b=e.target.closest('[data-copy]');if(!b)return;
   var el=document.getElementById(b.dataset.copy);if(!el)return;navigator.clipboard.writeText(el.innerText||el.value).then(function(){

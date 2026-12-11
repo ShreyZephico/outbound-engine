@@ -227,6 +227,6 @@ def process_lead(eng: Engine, lead_id: int) -> str:
     return "pushed"
 
 
-def push_lead(eng: Engine, lead_id: int) -> int:
-    """Start the email sequence for a READY lead (email 1 is scheduled into the prospect's business hours)."""
-    return queue_lead(eng, lead_id)
+def push_lead(eng: Engine, lead_id: int, send_at=None) -> int:
+    """Start the email sequence for a READY lead. Email 1 goes out at `send_at` if given, else in business hours."""
+    return queue_lead(eng, lead_id, send_at)

@@ -493,7 +493,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                      f'<p>{now_ist:%A}, {now_ist.day} {now_ist:%B %Y} · {now_ist.strftime("%I:%M %p").lstrip("0")} IST</p></div>'
                      f'<div class="hello-tags">{"".join(f"<span>{E(x)}</span>" for x in tags)}</div></div>')
 
-            ready_html = "".join(_lead_card(l, tok, now) for l in ready)
+            ready_html = "".join(_lead_card(l, tok, now, e.s.tz) for l in ready)
 
         body = (hello
                 + ui.section("Your to-do", f'<div class="card list">{todo_html}</div>', count=len(todo),
@@ -655,7 +655,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                       f'<div class="actions" style="align-items:center">{ui.status_badge(l.status)} {ui.score_ring(l.icp_score)}</div></div>')
             actions = ""
             if l.status == LeadStatus.READY:
-                actions = _push_reject_forms(l.id, tok, nxt=f"/leads/{l.id}")
+                actions = _push_reject_forms(l.id, tok, f"/leads/{l.id}", e.s.tz, now)
             copy = l.copy or {}
             emails = (f'<div class="card lead">{_email_tabs(l, copy)}'
                       f'{"<div class=lead-foot><span class=muted>Review the copy, then decide.</span>" + actions + "</div>" if actions else ""}</div>'
@@ -699,17 +699,30 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         return page(e, title=l.full_name or "Lead", active="leads", body=body, msg=msg, tone=tone)
 
     @app.post("/leads/{lead_id}/push")
-    def push(lead_id: int, csrf: str = Form(""), next: str = Form(""), e: Engine = Depends(admin)):
+    def push(lead_id: int, csrf: str = Form(""), next: str = Form(""), when: str = Form("asap"), send_at: str = Form(""),
+             e: Engine = Depends(admin)):
         check_csrf(e, csrf)
         dest = safe_next(next)
+        chosen = None
+        if when == "at":
+            try:
+                local = datetime.strptime(send_at, "%Y-%m-%dT%H:%M").replace(tzinfo=e.s.tz)
+            except ValueError:
+                return back(dest, "Pick a valid date and time for the first email.", "red")
+            chosen = local.astimezone(timezone.utc).replace(tzinfo=None)
+            if chosen < e.now() - timedelta(minutes=1):
+                return back(dest, "That time has already passed. Pick a time in the future.", "red")
+            if chosen > e.now() + timedelta(days=60):
+                return back(dest, "Pick a date within the next 60 days.", "red")
         if not e.s.mock_mode and not (e.s.zoho_refresh_token and e.s.zoho_from_email):
             return back(dest, "Can't start emailing yet: connect Zoho Mail in .env first (see README).", "red")
         try:
-            push_lead(e, lead_id)
+            push_lead(e, lead_id, chosen)
         except Exception as ex:  # surface API/state errors to the user instead of a 500
             log.exception("push failed")
             return back(dest, f"Push failed: {ex}", "red")
-        return back(dest, "Email sequence started. Email 1 will go out in the prospect's business hours." + (" (test mode: nothing is really sent)" if e.s.dry_run else ""))
+        when_txt = (f"on {ui.ago(chosen, e.now())} IST" if chosen else "in the prospect's business hours")
+        return back(dest, f"Email sequence scheduled. Email 1 will go out {when_txt}." + (" (test mode: nothing is really sent)" if e.s.dry_run else ""))
 
     @app.post("/leads/{lead_id}/reject")
     def reject_lead(lead_id: int, csrf: str = Form(""), next: str = Form(""), e: Engine = Depends(admin)):
@@ -1197,14 +1210,30 @@ def _action_detail(e, tok: str, *, kind: str, status: str, run_at, created_at, d
     return f'<div class="card card-pad">{head}{box}{facts}{draft}{cancel}</div>'
 
 
-def _push_reject_forms(lead_id: int, tok: str, nxt: str = "/review") -> str:
+def _send_dialog(lead_id: int, hidden: str, tz: ZoneInfo, now: datetime) -> str:
+    """Pop-up that asks when email 1 should go out (India time). The follow-ups are then spaced from that day."""
+    local_now = now.replace(tzinfo=timezone.utc).astimezone(tz)
+    start = (local_now + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M")
+    return (f'<dialog class="send-dlg" id="send-{lead_id}"><form method=post action="/leads/{lead_id}/push">{hidden}'
+            f'<h3>When should the first email go out?</h3>'
+            f'<p class="muted small">Emails 2 and 3 follow automatically (3 and then 4 business days later) and stop if they reply.</p>'
+            f'<label class="send-opt"><input type=radio name=when value=asap checked> '
+            f'<span><b>As soon as possible</b><small>Inside the prospect&#39;s working hours (9:00 AM - 5:00 PM their time)</small></span></label>'
+            f'<label class="send-opt"><input type=radio name=when value=at> '
+            f'<span><b>Pick a date and time</b><small>India time (IST). It is sent exactly then, even outside their working hours.</small></span></label>'
+            f'<input type="datetime-local" name="send_at" class="send-when" value="{start}" min="{start}" disabled>'
+            f'<div class="actions" style="justify-content:flex-end;margin-top:16px">'
+            f'<button type=button class="btn btn-ghost" data-close>Cancel</button>'
+            f'<button class="btn btn-primary">{ui.icon("send", 16)} Schedule</button></div></form></dialog>')
+
+
+def _push_reject_forms(lead_id: int, tok: str, nxt: str, tz: ZoneInfo, now: datetime) -> str:
     hidden = ui.csrf_input(tok) + f'<input type=hidden name=next value="{E(nxt)}">'
     return (f'<div class="actions">'
             f'<form method=post action="/leads/{lead_id}/reject">{hidden}<button class="btn btn-danger" '
             f'data-confirm="Reject this lead? It will never be contacted.">{ui.icon("x", 16)} Reject</button></form>'
-            f'<form method=post action="/leads/{lead_id}/push">{hidden}<button class="btn btn-primary" '
-            f'data-confirm="Start emailing this lead? The 3-email sequence will begin.">{ui.icon("send", 16)} Start emailing</button></form>'
-            f'</div>')
+            f'<button type=button class="btn btn-primary" data-open="send-{lead_id}">{ui.icon("send", 16)} Start emailing</button>'
+            f'</div>' + _send_dialog(lead_id, hidden, tz, now))
 
 
 def _email_tabs(l: Lead, c: dict) -> str:
@@ -1236,7 +1265,7 @@ def _email_tabs(l: Lead, c: dict) -> str:
             f'<article class="tab-panel">{li}</article></div>')
 
 
-def _lead_card(l: Lead, tok: str, now) -> str:
+def _lead_card(l: Lead, tok: str, now: datetime, tz: ZoneInfo) -> str:
     c = l.copy or {}
     posts = (l.signals or {}).get("recent_posts") or []
     comp = l.company
@@ -1252,7 +1281,7 @@ def _lead_card(l: Lead, tok: str, now) -> str:
             f'{"<div class=why><b>Why it fits:</b> " + E(l.icp_reasoning) + "</div>" if l.icp_reasoning else ""}'
             f'{signal}{_email_tabs(l, c)}'
             f'<div class="lead-foot"><span class="small muted">Added {ui.ago(l.created_at, now)}</span>'
-            f'{_push_reject_forms(l.id, tok)}</div></div>')
+            f'{_push_reject_forms(l.id, tok, '/review', tz, now)}</div></div>')
 
 
 def _todo(ic: str, tone: str, title: str, sub: str, href: str, btn: str) -> str:

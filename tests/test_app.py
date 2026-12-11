@@ -192,3 +192,47 @@ def test_nothing_private_is_public(eng):
             assert r.status_code == 303 and r.headers["location"].startswith("/login"), path
             assert c.get(path).status_code == 401, path
         assert "no-store" in c.get("/login").headers["cache-control"]
+
+
+def test_start_emailing_asks_for_a_time_and_sends_exactly_then(eng):
+    from datetime import datetime, timedelta
+
+    from outbound.loops.replies import run_due_actions
+    eng.s.dry_run = True
+    run_sourcing(eng, limit=1)  # leaves the lead READY, waiting for the human
+    eng.s.dry_run = False
+    with eng.db.session() as s:
+        lid = s.scalars(select(Lead.id).where(Lead.status == LeadStatus.READY)).first()
+    with client(eng) as c:
+        page = c.get(f"/leads/{lid}", auth=AUTH).text
+        assert "When should the first email go out?" in page and "Pick a date and time" in page and 'type="datetime-local"' in page
+        tok = re.search(r"name=csrf value='([0-9a-f]+)'", page).group(1)
+        url = f"/leads/{lid}/push"
+        # a time in the past, or nonsense, is refused and nothing is queued
+        for bad in ("2020-01-01T10:00", "not-a-time", ""):
+            c.post(url, auth=AUTH, data={"csrf": tok, "when": "at", "send_at": bad})
+        with eng.db.session() as s:
+            assert s.get(Lead, lid).status == LeadStatus.READY
+        # Sunday 3:00 AM India time: far outside business hours, but it is what the person asked for
+        r = c.post(url, auth=AUTH, data={"csrf": tok, "when": "at", "send_at": "2026-12-06T03:00"}, follow_redirects=False)
+        assert r.status_code == 303
+    with eng.db.session() as s:
+        a = s.scalar(select(ScheduledAction).where(ScheduledAction.kind == "seq_email"))
+        assert a.run_at == datetime(2026, 12, 5, 21, 30) and a.payload == {"step": 1, "exact": True}  # IST -> UTC
+    eng.clock[0] = a.run_at - timedelta(minutes=1)
+    assert run_due_actions(eng) == [] and eng.mail.sent == []
+    eng.clock[0] = a.run_at + timedelta(minutes=1)
+    assert run_due_actions(eng) == ["sent"] and len(eng.mail.sent) == 1
+
+
+def test_start_emailing_as_soon_as_possible_still_uses_business_hours(eng):
+    eng.s.dry_run = True
+    run_sourcing(eng, limit=1)
+    eng.s.dry_run = False
+    with eng.db.session() as s:
+        lid = s.scalars(select(Lead.id).where(Lead.status == LeadStatus.READY)).first()
+    with client(eng) as c:
+        tok = re.search(r"name=csrf value='([0-9a-f]+)'", c.get(f"/leads/{lid}", auth=AUTH).text).group(1)
+        assert c.post(f"/leads/{lid}/push", auth=AUTH, data={"csrf": tok, "when": "asap"}, follow_redirects=False).status_code == 303
+    with eng.db.session() as s:
+        assert s.scalar(select(ScheduledAction).where(ScheduledAction.kind == "seq_email")).payload == {"step": 1}
