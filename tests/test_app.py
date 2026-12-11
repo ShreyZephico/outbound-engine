@@ -239,3 +239,25 @@ def test_start_emailing_as_soon_as_possible_still_uses_business_hours(eng):
         assert c.post(f"/leads/{lid}/push", auth=AUTH, data={"csrf": tok, "when": "asap"}, follow_redirects=False).status_code == 303
     with eng.db.session() as s:
         assert s.scalar(select(ScheduledAction).where(ScheduledAction.kind == "seq_email")).payload == {"step": 1}
+
+
+def test_write_an_email_from_the_lead_page(eng):
+    run_sourcing(eng, limit=1)
+    with eng.db.session() as s:
+        lead = s.scalars(select(Lead).where(Lead.status == LeadStatus.QUEUED)).first()
+        lid, email = lead.id, lead.email
+    inbound(eng, email, "Yes let's connect on Monday, please share the google meet link")
+    with client(eng) as c:
+        page = c.get(f"/leads/{lid}", auth=AUTH).text
+        assert "Write an email to" in page and "Conversation" in page and "google meet link" in page
+        tok = re.search(r"name=csrf value='([0-9a-f]+)'", page).group(1)
+        url = f"/leads/{lid}/email"
+        assert c.post(url, auth=AUTH, data={"csrf": "bad", "subject": "s", "body": "x"}).status_code == 403
+        c.post(url, auth=AUTH, data={"csrf": tok, "subject": "Re: hi", "body": "  "})        # empty: refused
+        assert eng.mail.sent == []
+        r = c.post(url, auth=AUTH, data={"csrf": tok, "subject": "Re: hi", "body": "Meet link: https://meet.google.com/x"},
+                   follow_redirects=False)
+        assert r.status_code == 303
+        after = c.get(f"/leads/{lid}", auth=AUTH).text
+        assert "meet.google.com/x" in after and "You" in after
+    assert eng.mail.sent[-1]["to"] == email

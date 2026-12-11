@@ -453,3 +453,55 @@ def test_as_soon_as_possible_means_now_inside_working_hours_else_next_morning(en
     assert r1 == datetime(2026, 12, 2, 15, 0)
     assert r2 > datetime(2026, 12, 3, 13, 59)  # Thursday 9:00 New York is 14:00 UTC, plus a little jitter
     assert eng.clock[0] < r2
+
+
+# ------------------------------------------------------------------ manual email (human writes, no Claude)
+def test_manual_email_goes_in_the_same_thread_and_the_human_owns_it(eng):
+    import pytest
+    from outbound.loops.replies import send_manual_email
+    run_sourcing(eng, limit=1)
+    e = queued(eng)[0].email
+    lid = queued(eng)[0].id
+    reply(eng, e, "Let's talk - can we book a call Friday?")
+    inbound_id = eng.mail.inbox[-1]["id"]
+    brain_calls = eng.brain.usage["calls"]
+    r = send_manual_email(eng, lid, "", "Monday 3 PM works. Google Meet: https://meet.google.com/abc-defg-hij")
+    sent = eng.mail.sent[-1]
+    assert sent["to"] == e and sent["reply_to"] == inbound_id            # same thread as their reply
+    assert "meet.google.com/abc-defg-hij" in sent["text"] and "Acme Pipeline" in sent["text"]  # body + signature
+    assert eng.brain.usage["calls"] == brain_calls                          # no Claude involved
+    l = lead(eng, e)
+    assert l.status == LeadStatus.HANDED_OFF and l.auto_reply_locked
+    with eng.db.session() as s:
+        m = s.scalars(select(Message).where(Message.lead_id == lid).order_by(Message.id.desc())).first()
+        assert m.direction == "out" and m.step is None and not m.dry_run and m.provider_id == sent["id"]
+        assert not s.scalars(select(ScheduledAction).where(ScheduledAction.status.in_(["pending", "awaiting_approval"]))).all()
+        assert s.scalar(select(AuditLog).where(AuditLog.event == "manual_email_sent"))
+    assert any("Manual email sent" in n for n in eng.notify.sent) and r["subject"].lower().startswith("re:")
+    # their next answer is tracked, but stays with the human (Claude does not answer it)
+    reply(eng, e, "Great, see you then")
+    assert any("human-owned thread" in n for n in eng.notify.sent)
+    with eng.db.session() as s:
+        assert s.scalars(select(Message.direction).where(Message.lead_id == lid).order_by(Message.id)).all()[-3:] == ["in", "out", "in"]
+    # nothing else goes out automatically afterwards
+    eng.clock[0] += timedelta(days=30)
+    run_due_actions(eng)
+    assert len(eng.mail.sent) == 1  # only the manual one: the sequence was cancelled before email 1 went out
+    with pytest.raises(ValueError):
+        send_manual_email(eng, lid, "x", "   ")
+
+
+def test_manual_email_refuses_opted_out_and_respects_test_mode(eng):
+    import pytest
+    from outbound.loops.replies import send_manual_email
+    run_sourcing(eng, limit=2)
+    a, b = queued(eng)
+    reply(eng, a.email, "Please unsubscribe me.")
+    with pytest.raises(ValueError):
+        send_manual_email(eng, a.id, "hi", "Hello again")
+    eng.s.dry_run = True
+    before = len(eng.mail.sent)
+    assert send_manual_email(eng, b.id, "Hello", "Quick note")["dry_run"] is True
+    assert len(eng.mail.sent) == before
+    with eng.db.session() as s:
+        assert s.scalars(select(Message).where(Message.lead_id == b.id, Message.step.is_(None))).first().dry_run

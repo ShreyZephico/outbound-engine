@@ -828,6 +828,11 @@ a.next:hover b{color:var(--brand)}
 .send-opt b{display:block} .send-opt small{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
 .send-when{margin-top:12px;width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;background:var(--panel);color:var(--text)}
 .send-when:disabled{opacity:.45}
+.msg{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:10px;background:var(--panel)}
+.msg-out{border-left:4px solid var(--brand,#5b3df5)} .msg-in{border-left:4px solid #16a34a;background:var(--panel-2)}
+.msg-head{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.msg-body{white-space:pre-wrap;font-size:13.5px;color:var(--text-2);line-height:1.55;max-height:220px;overflow:auto}
+.msg-subject{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;font:inherit;background:var(--panel);color:var(--text)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 """
 

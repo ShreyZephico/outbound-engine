@@ -23,9 +23,9 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import desc, func, or_, select
 
 from . import ui
-from .db import AuditLog, Company, Lead, LeadStatus, Reply, ScheduledAction, Suppression
+from .db import AuditLog, Company, Lead, LeadStatus, Message, Reply, ScheduledAction, Suppression
 from .engine import Engine, build_engine
-from .loops.replies import approve_action, ingest_event, process_event, reject_action
+from .loops.replies import approve_action, ingest_event, process_event, reject_action, send_manual_email
 from .loops.sending import SEQ, daily_cap, sent_today, unsub_email_from_token
 from .loops.sourcing import push_lead
 
@@ -647,6 +647,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             audit = s.scalars(select(AuditLog).where(AuditLog.lead_id == l.id).order_by(desc(AuditLog.at)).limit(40)).all()
             acts = s.scalars(select(ScheduledAction).where(ScheduledAction.lead_id == l.id)
                              .order_by(desc(ScheduledAction.created_at))).all()
+            thread = s.scalars(select(Message).where(Message.lead_id == l.id).order_by(Message.at, Message.id)).all()
 
             header = (f'<div class="card card-pad" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">'
                       f'{ui.avatar(l.full_name, l.email)}'
@@ -689,8 +690,10 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                          f'{_audit_detail(a.detail)}</li>' for a in audit)
             timeline = (f'<div class="card card-pad" style="margin-top:16px"><h3 style="font-size:14px;margin-bottom:12px">'
                         f'Activity</h3>{"<ul class=timeline>" + tl + "</ul>" if tl else "<p class=muted>No activity yet.</p>"}</div>')
+            convo = _conversation(l, thread, tok, now)
         body = (f'<a class="back" href="/leads">{ui.icon("arrow-left", 15)} All leads</a>{header}'
                 f'<div class="grid-2" style="margin-top:20px"><div>'
+                + convo
                 + ui.section("Email sequence", emails + qa_html)
                 + ui.section("Replies", rep_html, count=len(reps))
                 + (ui.section("Scheduled & approvals", f'<div class="card list">{act_html}</div>', count=len(acts),
@@ -724,6 +727,21 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         with e.db.session() as s:
             first_at = s.get(ScheduledAction, aid).run_at
         return back(dest, f"Email sequence scheduled. Email 1 will go out {ui.ago_text(first_at, e.now())} IST." + (" (test mode: nothing is really sent)" if e.s.dry_run else ""))
+
+    @app.post("/leads/{lead_id}/email")
+    def manual_email(lead_id: int, csrf: str = Form(""), subject: str = Form(""), body: str = Form(""),
+                     e: Engine = Depends(admin)):
+        check_csrf(e, csrf)
+        dest = f"/leads/{lead_id}"
+        try:
+            r = send_manual_email(e, lead_id, subject, body)
+        except ValueError as ex:
+            return back(dest, str(ex), "red")
+        except Exception as ex:  # Zoho problem etc.: say so instead of a 500, and nothing is recorded as sent
+            log.exception("manual email failed")
+            return back(dest, f"The email could not be sent: {ex}", "red")
+        return back(dest, "Test mode: the email was NOT really sent." if r["dry_run"]
+                    else "Email sent. You own this conversation now; their replies will appear below.")
 
     @app.post("/leads/{lead_id}/reject")
     def reject_lead(lead_id: int, csrf: str = Form(""), next: str = Form(""), e: Engine = Depends(admin)):
@@ -1226,6 +1244,33 @@ def _send_dialog(lead_id: int, hidden: str, tz: ZoneInfo, now: datetime) -> str:
             f'<div class="actions" style="justify-content:flex-end;margin-top:16px">'
             f'<button type=button class="btn btn-ghost" data-close>Cancel</button>'
             f'<button class="btn btn-primary">{ui.icon("send", 16)} Schedule</button></div></form></dialog>')
+
+
+def _conversation(l: Lead, thread: list[Message], tok: str, now: datetime) -> str:
+    """Every email to and from this lead, oldest first, plus a box to write one yourself."""
+    items = "".join(
+        f'<div class="msg {"msg-out" if m.direction == "out" else "msg-in"}">'
+        f'<div class="msg-head"><b>{"You" if m.direction == "out" else E(l.first_name or "They")}</b>'
+        f'<span class="small muted">{E(m.subject or "")} · {ui.ago(m.at, now)}'
+        f'{" · email " + str(m.step) + " of 3" if m.step else ""}{" · TEST, not sent" if m.dry_run else ""}</span></div>'
+        f'<div class="msg-body">{E(m.text)}</div></div>' for m in thread)
+    thread_html = items or '<p class="muted small" style="margin:0">No emails yet.</p>'
+    last = next((m.subject for m in reversed(thread) if m.subject), None) or (l.copy or {}).get("subject_line") or ""
+    subject = last if last.lower().startswith("re:") or not last else "Re: " + last
+    if l.status in (LeadStatus.DO_NOT_CONTACT, LeadStatus.BOUNCED):
+        form = (f'<div class="banner t-red">{ui.icon("alert")}<div>This lead opted out or bounced, so it cannot be emailed.</div></div>')
+    else:
+        form = (f'<form method=post action="/leads/{l.id}/email" class="editor" style="margin-top:14px">{ui.csrf_input(tok)}'
+                f'<div class="field">Write an email to {E(l.full_name or l.email)} &lt;{E(l.email)}&gt;</div>'
+                f'<input name=subject value="{E(subject)}" class="msg-subject" placeholder="Subject">'
+                f'<textarea name=body id="manual-{l.id}" data-count="wc-{l.id}" style="min-height:150px" '
+                f'placeholder="Write your message, for example the meeting link..." required></textarea>'
+                f'<div class="editor-bar"><span class="small muted"><span id="wc-{l.id}"></span> Your signature and the opt-out '
+                f'line are added automatically. Sending stops the automatic sequence: you own this conversation.</span>'
+                f'<button class="btn btn-primary" data-confirm="Send this email to {E(l.email)} now?">'
+                f'{ui.icon("send", 16)} Send email</button></div></form>')
+    return ui.section("Conversation", f'<div class="card card-pad">{thread_html}{form}</div>', count=len(thread),
+                      sub="Everything sent to and received from this person, and a box to write your own email.")
 
 
 def _push_reject_forms(lead_id: int, tok: str, nxt: str, tz: ZoneInfo, now: datetime) -> str:

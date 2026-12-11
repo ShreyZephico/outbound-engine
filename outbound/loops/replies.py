@@ -10,7 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from ..db import InboundEvent, Lead, LeadStatus, Reply, ScheduledAction, Suppression
+from ..db import InboundEvent, Lead, LeadStatus, Message, Reply, ScheduledAction, Suppression
 from ..engine import Engine
 from ..textutil import strip_quoted
 from ..timing import add_business_days, lead_tz, parse_date, schedule_on_date, schedule_reply
@@ -398,3 +398,42 @@ def _finish(eng: Engine, aid: int, status: str, err: str | None = None) -> None:
         a.status, a.done_at = status, eng.now()
         if err:
             a.last_error = err[:1000]
+
+
+# ------------------------------------------------------------------ manual email (a person writes, no Claude)
+def send_manual_email(eng: Engine, lead_id: int, subject: str, body: str) -> dict[str, Any]:
+    """A human writes an email to one lead (for example to share a meeting link) and it goes out in the same
+    thread. The person now owns the conversation: the sequence stops and Claude stops auto-handling replies."""
+    body = body.strip()
+    if not body:
+        raise ValueError("Write something first: the email is empty.")
+    with eng.db.session() as s:
+        lead = s.get(Lead, lead_id)
+        if lead is None:
+            raise ValueError("lead not found")
+        email, name, status = lead.email, lead.full_name or lead.email, lead.status
+        if status in (LeadStatus.DO_NOT_CONTACT, LeadStatus.BOUNCED):
+            raise ValueError(f"{name} opted out or the address bounced: this lead cannot be emailed.")
+        allowed = {x.strip().lower() for x in eng.s.allow_test_emails.split(",")}
+        if email not in allowed and s.scalar(select(Suppression.id).where(
+                Suppression.value.in_([email, email.split("@", 1)[1]])).limit(1)):
+            raise ValueError(f"{email} is on the suppression list.")
+        reply_to = s.scalar(select(Message.provider_id).where(
+            Message.lead_id == lead_id, Message.direction == "in", Message.provider_id.is_not(None))
+            .order_by(Message.id.desc()).limit(1))
+        subject = subject.strip() or _re((lead.copy or {}).get("subject_line"))
+    text = compose(eng, body, email)
+    pid = None
+    if not eng.s.dry_run:
+        pid = eng.mail.reply(reply_to=reply_to, to=email, subject=subject, text=text)["message_id"]
+    record_message(eng, lead_id, "out", subject, text, pid, dry_run=eng.s.dry_run)
+    with eng.db.session() as s:
+        lead = s.get(Lead, lead_id)
+        cancelled = _cancel_open_actions(s, lead_id, "you took over this conversation")
+        lead.auto_reply_locked = True
+        lead.status = LeadStatus.HANDED_OFF
+    eng.db.audit("manual_email_sent", lead_id, subject=subject, dry_run=eng.s.dry_run, cancelled=cancelled)
+    eng.notify.send(f"{'[TEST MODE, nothing is really sent] ' if eng.s.dry_run else ''}:email: Manual email "
+                    f"{'planned' if eng.s.dry_run else 'sent'} to {name} <{email}> (subject: {subject}). "
+                    f"You own this thread now; their replies will show up in the app.\n> {body[:300]}")
+    return {"subject": subject, "dry_run": eng.s.dry_run, "cancelled": cancelled}
