@@ -359,6 +359,19 @@ def test_inbox_poller_only_reads_prospects_and_bounces(eng):
         assert s.scalars(select(Message.text).where(Message.direction == "in")).all() == ["Please unsubscribe me"]
 
 
+def test_allow_test_emails_overrides_suppressed_domain_only_for_listed_address(eng):
+    run_sourcing(eng, limit=2)
+    a, b = [l.email for l in queued(eng)]
+    with eng.db.session() as s:
+        for e in (a, b):
+            s.add(Suppression(value=e.split("@")[1], kind="domain"))
+    eng.s.allow_test_emails = a.upper()
+    eng.clock[0] += timedelta(hours=26)
+    run_due_actions(eng, limit=50)
+    sent_to = {m["to"] for m in eng.mail.sent}
+    assert b not in sent_to and sent_to <= {a}
+
+
 def test_unsubscribe_link_token(eng):
     from outbound.loops.sending import unsub_email_from_token, unsub_token
     t = unsub_token(eng, "Bob@X.com")

@@ -147,6 +147,7 @@ def run_sequence_action(eng: Engine, aid: int) -> str:
         copy = dict(lead.copy or {})
         suppressed = s.scalar(select(func.count()).select_from(Suppression).where(
             Suppression.value.in_([email, email.split("@", 1)[1]]))) > 0
+        suppressed = suppressed and email not in {x.strip().lower() for x in eng.s.allow_test_emails.split(",")}
     tz = lead_tz(tzname, eng.s.default_timezone)
 
     if status != LeadStatus.QUEUED or suppressed:

@@ -78,6 +78,8 @@ class Settings:
     zoho_from_email: str = ""
     zoho_test_to: str = ""
     sender_name: str = ""
+    # exact addresses that may be emailed even though their domain is suppressed (your own test inboxes)
+    allow_test_emails: str = ""
     # linkedin
     linkedin_provider: str = "none"
     apify_token: str = ""
@@ -166,6 +168,7 @@ def load_settings(env_file: str | Path | None = None, **overrides: Any) -> Setti
         zoho_from_email=_str("ZOHO_FROM_EMAIL"),
         zoho_test_to=_str("ZOHO_TEST_TO"),
         sender_name=_str("SENDER_NAME"),
+        allow_test_emails=_str("ALLOW_TEST_EMAILS"),
         linkedin_provider=_str("LINKEDIN_PROVIDER", "none").lower(),
         apify_token=_str("APIFY_TOKEN"),
         apify_profile_actor=_str("APIFY_PROFILE_ACTOR"),
