@@ -1,4 +1,4 @@
-"""`outbound demo` — runs every loop end-to-end against in-memory Apollo/Instantly/LinkedIn.
+"""`outbound demo` — runs every loop end-to-end against in-memory Apollo/Zoho Mail/LinkedIn.
 No API keys needed (pass --real-claude with ANTHROPIC_API_KEY set to use the real model)."""
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 
 from .config import ROOT, load_settings
-from .db import Lead, LeadStatus, ScheduledAction
+from .db import AuditLog, Lead, LeadStatus, Message, ScheduledAction
 from .engine import build_engine
 from .loops.guardrails import maybe_learn, run_guardrails
-from .loops.replies import ingest_webhook, process_event, run_due_actions
+from .loops.inbox import poll_inbox
+from .loops.replies import process_pending_events, run_due_actions
 from .loops.sourcing import run_sourcing
 
 
@@ -42,9 +43,9 @@ def run_demo(real_claude: bool = False) -> None:
     eng.now = lambda: clock[0]
     eng.rng.seed(7)
     brain = type(eng.brain).__name__
-    print(f"Brain: {brain}  ·  DB: {db_path}  ·  Apollo/Instantly/LinkedIn: in-memory mocks")
+    print(f"Brain: {brain}  ·  DB: {db_path}  ·  Apollo/Zoho Mail/LinkedIn: in-memory mocks")
 
-    _h("LOOP A+B  daily sourcing -> LinkedIn signals -> ICP gate -> copy -> QA -> Instantly")
+    _h("LOOP A+B  daily sourcing -> LinkedIn signals -> ICP gate -> copy -> QA -> email sequence")
     st = run_sourcing(eng)
     print({k: v for k, v in st.items() if v})
     with eng.db.session() as ses:
@@ -59,23 +60,25 @@ def run_demo(real_claude: bool = False) -> None:
             print(f"  subject: {sample.copy['subject_line']}\n  " + sample.copy["email_step_1"].replace("\n", "\n  "))
             print(f"  linkedin note: {sample.linkedin_note}")
         targets = [(l.email, l.company.domain) for l in queued]
-    print(f"\nInstantly now holds {len(eng.instantly.leads)} leads with custom variables "
-          f"{sorted(next(iter(eng.instantly.leads.values()))['custom_variables'])}")
 
-    _h("LOOP C  replies arrive as webhooks -> Claude triage -> routing")
+    _h("SEQUENCE  email 1 goes out inside each prospect's business hours (warm-up cap applies)")
+    clock[0] += timedelta(hours=26)
+    print("  results:", run_due_actions(eng))
+    print(f"  Zoho mock has sent {len(eng.mail.sent)} cold emails; follow-ups 2 and 3 are now scheduled")
+
+    _h("LOOP C  replies land in the Zoho inbox -> poller -> Claude triage -> routing")
+    eng.db.kv_set("inbox_cursor_ms", 0)  # a real server starts from "now"; the demo wants the fake inbox read
     if len(targets) < len(SCENARIOS):
         print(f"(only {len(targets)} queued leads; running the first {len(targets)} scenarios)")
     for (label, text), (email, domain) in zip(SCENARIOS, targets):
-        text = text.format(domain=domain)
-        payload = eng.instantly.simulate_inbound(email, text)
-        ev, new = ingest_webhook(eng, payload)
-        process_event(eng, ev)
-        dup_ev, dup_new = ingest_webhook(eng, payload)  # Instantly retries happen; must be a no-op
+        eng.mail.simulate_inbound(email, text.format(domain=domain))
+    print("  poll:", poll_inbox(eng), "-> processed", process_pending_events(eng), "events")
+    print("  poll again (same mail must be a no-op):", poll_inbox(eng))
+    for (label, text), (email, domain) in zip(SCENARIOS, targets):
         with eng.db.session() as ses:
             lead = ses.scalar(select(Lead).where(Lead.email == email))
             print(f"  expected {label:<13} -> lead now {lead.status:<18} locked={lead.auto_reply_locked!s:<5} "
-                  f"(duplicate webhook ignored: {not dup_new})  “{text[:48]}”")
-    print(f"\nInstantly block list: {sorted(eng.instantly.blocked)}")
+                  f"“{text.format(domain=domain)[:48]}”")
 
     with eng.db.session() as ses:
         acts = ses.scalars(select(ScheduledAction).order_by(ScheduledAction.id)).all()
@@ -86,8 +89,9 @@ def run_demo(real_claude: bool = False) -> None:
     _h("Time passes: +3h -> due auto-replies go out in-thread (human-like delay, business hours)")
     clock[0] += timedelta(hours=3)
     print("  results:", run_due_actions(eng))
-    for r in eng.instantly.sent_replies:
-        print(f"  SENT to {r['to']}  [{r['subject']}]\n    " + r["text"].replace("\n", "\n    "))
+    for r in eng.mail.sent:
+        if r["reply_to"]:
+            print(f"  SENT to {r['to']}  [{r['subject']}]\n    " + r["text"].replace("\n", "\n    "))
 
     _h("Human approves the HIGH_INTENT draft from the dashboard")
     from .loops.replies import approve_action
@@ -102,16 +106,18 @@ def run_demo(real_claude: bool = False) -> None:
     _h("Time passes to 2026-12-16 -> OOO lead is re-engaged after their return date")
     clock[0] = datetime(2026, 12, 16, 20, 0)
     print("  results:", run_due_actions(eng))
-    print(f"  total in-thread replies sent: {len(eng.instantly.sent_replies)}")
+    print(f"  total in-thread replies sent: {sum(1 for r in eng.mail.sent if r['reply_to'])}")
 
     _h("LOOP D  guardrails: simulate a bad list (4.5% bounces over 400 sends)")
-    eng.instantly.analytics_override = {"sent": 400, "bounced": 18, "unsubscribed": 2, "replies": 9}
+    with eng.db.session() as ses:
+        lid = ses.scalar(select(Lead.id).limit(1))
+        ses.add_all([Message(lead_id=lid, direction="out", step=1, text="x", at=eng.now()) for _ in range(400)])
+        ses.add_all([AuditLog(event="bounced", at=eng.now()) for _ in range(18)])
     g = run_guardrails(eng)
-    print(f"  tripped: {g['tripped']}  ·  Instantly campaign status: {eng.instantly.campaign_status}")
+    print(f"  tripped: {g['tripped']}")
     st2 = run_sourcing(eng)
     print(f"  next sourcing run -> {st2.get('skipped')}")
     eng.db.kv_set("circuit_open", None)
-    eng.instantly.analytics_override = None
 
     _h("LOOP D  self-optimisation: reply data per angle -> new copy guidelines")
     s.learning_min_sample = 1

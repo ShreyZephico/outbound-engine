@@ -6,8 +6,8 @@ import pytest
 
 from outbound.clients.apollo import ApolloClient, normalize_domain
 from outbound.clients.http import ApiError
-from outbound.clients.instantly import InstantlyClient, strip_quoted, text_to_html
 from outbound.clients.linkedin import ApifySignals
+from outbound.textutil import strip_quoted, text_to_html
 
 
 def recorder(handler):
@@ -71,46 +71,6 @@ def test_4xx_raises_with_body():
     with pytest.raises(ApiError) as e:
         c.search_organizations({})
     assert e.value.status == 422 and "bad filter" in str(e.value)
-
-
-def test_instantly_shapes():
-    def handler(req):
-        p = req.url.path
-        if p.endswith("/leads"):
-            return httpx.Response(200, json={"id": "L1"})
-        if p.endswith("/campaigns/analytics"):
-            return httpx.Response(200, json=[{"campaign_id": "C1", "leads_count": 50, "contacted_count": 20,
-                                              "emails_sent_count": 100, "bounced_count": 2, "reply_count": 3}])
-        if p.endswith("/emails") and req.method == "GET":
-            return httpx.Response(200, json={"items": [
-                {"id": "e2", "timestamp_email": "2026-12-02T10:00:00Z", "from_address_email": "Bob@x.com",
-                 "subject": "Re: hi", "body": {"html": "<p>Sounds good</p><p>On Tue, Alex wrote:</p><p>&gt; old</p>"},
-                 "eaccount": "alex@try.com"},
-                {"id": "e1", "timestamp_email": "2026-12-01T10:00:00Z", "from_address_email": "alex@try.com",
-                 "subject": "hi", "body": {"text": "Hello Bob"}, "eaccount": "alex@try.com"}]})
-        return httpx.Response(200, json={"ok": True})
-    calls, t = recorder(handler)
-    c = InstantlyClient("TOKEN", transport=t, sleep=lambda s: None)
-    c.add_lead("C1", email="bob@x.com", first_name="Bob", last_name=None, company_name="X", website="x.com",
-               personalization="hi", custom_variables={"subject_line": "s", "email_step_1": "b"})
-    b = json.loads(calls[-1].content)
-    assert calls[-1].headers["authorization"] == "Bearer TOKEN"
-    assert b["campaign"] == "C1" and b["skip_if_in_workspace"] is True and "last_name" not in b
-    assert b["custom_variables"]["email_step_1"] == "b"
-    a = c.campaign_analytics("C1", "2026-11-29", "2026-12-02")
-    assert a["sent"] == 100 and a["leads"] - a["contacted"] == 30
-    assert calls[-1].url.params["id"] == "C1" and calls[-1].url.params["start_date"] == "2026-11-29"
-    th = c.list_emails("bob@x.com", "C1")
-    assert [m["id"] for m in th] == ["e1", "e2"]  # sorted oldest first
-    assert th[1]["direction"] == "inbound" and th[1]["text"] == "Sounds good"
-    c.reply(reply_to_uuid="e2", eaccount="alex@try.com", subject="Re: hi", text="Line one\n\nLine two")
-    rb = json.loads(calls[-1].content)
-    assert calls[-1].url.path.endswith("/emails/reply")
-    assert rb["reply_to_uuid"] == "e2" and rb["body"]["html"] == "Line one<br><br>Line two"
-    c.block("Bob@X.com")
-    assert calls[-1].url.path.endswith("/block-lists-entries") and json.loads(calls[-1].content) == {"bl_value": "bob@x.com"}
-    c.pause_campaign("C1")
-    assert calls[-1].url.path.endswith("/campaigns/C1/pause") and calls[-1].method == "POST"
 
 
 def test_strip_quoted_and_html():

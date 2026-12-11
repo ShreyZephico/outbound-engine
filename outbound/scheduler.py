@@ -1,15 +1,17 @@
 """Minimal, restart-safe scheduler. No cron daemon needed: a background thread ticks every 30s,
 runs daily jobs once per local date (catching up if the server was down at the scheduled time),
-and drains the webhook + scheduled-action queues every tick."""
+checks the Zoho inbox every couple of minutes, and drains the event + scheduled-email queues every tick."""
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime
 from typing import Callable
 
 from .engine import Engine
 from .loops.guardrails import run_guardrails
+from .loops.inbox import poll_inbox
 from .loops.replies import process_pending_events, run_due_actions
 from .loops.sourcing import run_sourcing
 
@@ -22,6 +24,7 @@ class Scheduler:
         self.interval = interval
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._last_poll = 0.0
         self._locks = {"sourcing": threading.Lock(), "guardrails": threading.Lock()}
 
     def start(self) -> None:
@@ -71,5 +74,11 @@ class Scheduler:
         now_local = datetime.now(self.eng.s.tz)
         self._daily("guardrails", self.eng.s.guardrails_time, lambda: run_guardrails(self.eng), now_local)
         self._daily("sourcing", self.eng.s.sourcing_time, self._sourcing_after_guardrails, now_local)
+        if time.monotonic() - self._last_poll >= self.eng.s.inbox_poll_seconds:
+            self._last_poll = time.monotonic()
+            try:
+                poll_inbox(self.eng)
+            except Exception as e:  # Zoho hiccup: try again next time, never kill the loop
+                log.warning("inbox poll failed: %s", e)
         process_pending_events(self.eng)
         run_due_actions(self.eng)

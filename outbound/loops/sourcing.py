@@ -1,4 +1,4 @@
-"""Loop A (sourcing + enrichment) and Loop B (Claude gate + copy + Instantly injection)."""
+"""Loop A (sourcing + enrichment) and Loop B (Claude gate + copy + queueing into the email sequence)."""
 from __future__ import annotations
 
 import logging
@@ -7,10 +7,10 @@ from typing import Any
 
 from sqlalchemy import func, select
 
-from ..clients.instantly import text_to_html
 from ..copy_check import check_copy
-from ..db import Company, Lead, LeadStatus, Suppression
+from ..db import Company, Lead, LeadStatus, Message, Suppression
 from ..engine import Engine
+from .sending import queue_lead
 
 log = logging.getLogger("outbound.sourcing")
 
@@ -30,17 +30,13 @@ def compute_needed(eng: Engine) -> int:
     target = eng.s.daily_new_leads
     with eng.db.session() as s:
         ready = s.scalar(select(func.count()).select_from(Lead).where(Lead.status == LeadStatus.READY)) or 0
-    if eng.s.dry_run or not eng.campaign_id:
+    if eng.s.dry_run:
         return max(0, target - ready)
-    try:
-        a = eng.instantly.campaign_analytics(eng.campaign_id)
-        uncontacted = max(0, a["leads"] - a["contacted"])
-    except Exception as e:  # analytics hiccup -> fall back to local count of recent pushes
-        log.warning("analytics unavailable (%s); estimating from local DB", e)
-        with eng.db.session() as s:
-            since = eng.now() - timedelta(days=1)
-            uncontacted = s.scalar(select(func.count()).select_from(Lead).where(Lead.pushed_at >= since)) or 0
-    return max(0, target - uncontacted - ready)
+    with eng.db.session() as s:  # queued leads whose first email has not gone out yet
+        waiting = s.scalar(select(func.count()).select_from(Lead).where(
+            Lead.status == LeadStatus.QUEUED,
+            ~select(Message.id).where(Message.lead_id == Lead.id, Message.direction == "out").exists())) or 0
+    return max(0, target - waiting - ready)
 
 
 def build_context(lead: Lead, company: Company | None) -> dict[str, Any]:
@@ -154,7 +150,7 @@ def run_sourcing(eng: Engine, limit: int | None = None) -> dict[str, Any]:
     eng.notify.send(
         f"Daily sourcing: {stats['leads_created']} new verified contacts -> {stats['qualified']} qualified "
         f"({stats['discarded']} below ICP, {stats['copy_failed']} failed copy QA), "
-        f"{stats['pushed']} pushed to Instantly{' [DRY RUN]' if eng.s.dry_run else ''}. "
+        f"{stats['pushed']} queued to email{' [DRY RUN]' if eng.s.dry_run else ''}. "
         f"Claude calls so far: {eng.brain.usage['calls']}.")
     return stats
 
@@ -231,36 +227,6 @@ def process_lead(eng: Engine, lead_id: int) -> str:
     return "pushed"
 
 
-def push_lead(eng: Engine, lead_id: int) -> dict:
-    if not eng.campaign_id:
-        raise RuntimeError("INSTANTLY_CAMPAIGN_ID is not set")
-    with eng.db.session() as s:
-        lead = s.get(Lead, lead_id)
-        if lead.status != LeadStatus.READY:
-            raise RuntimeError(f"lead {lead_id} is {lead.status}, not READY")
-        c = lead.copy
-        fmt = (lambda t: text_to_html(t)) if eng.s.instantly_body_format == "html" else (lambda t: t)
-        variables = {
-            "subject_line": c["subject_line"],
-            "icebreaker": c["icebreaker"],
-            "email_step_1": fmt(c["email_step_1"]),
-            "email_step_2": fmt(c["email_step_2"]),
-            "email_step_3": fmt(c["email_step_3"]),
-            "angle": c["angle"],
-            "icp_score": lead.icp_score,
-        }
-        company = lead.company
-        resp = eng.instantly.add_lead(
-            eng.campaign_id, email=lead.email, first_name=lead.first_name, last_name=lead.last_name,
-            company_name=company.name if company else None,
-            website=company.domain if company else None, personalization=c["icebreaker"],
-            custom_variables=variables,
-        )
-        lead.status = LeadStatus.QUEUED
-        lead.campaign_id = eng.campaign_id
-        lead.instantly_lead_id = (resp or {}).get("id")
-        lead.pushed_at = eng.now()
-        if company:
-            company.last_contacted_at = eng.now()
-    eng.db.audit("pushed", lead_id, campaign=eng.campaign_id)
-    return resp
+def push_lead(eng: Engine, lead_id: int) -> int:
+    """Start the email sequence for a READY lead (email 1 is scheduled into the prospect's business hours)."""
+    return queue_lead(eng, lead_id)

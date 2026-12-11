@@ -21,17 +21,13 @@ class Engine:
     s: Settings
     db: Database
     apollo: Any
-    instantly: Any
+    mail: Any
     linkedin: Any
     brain: Any
     notify: Any
     kb: KnowledgeBase
     rng: random.Random = field(default_factory=random.Random)
     now: Callable[[], datetime] = utcnow  # naive UTC; overridable for demo/tests
-
-    @property
-    def campaign_id(self) -> str:
-        return self.s.instantly_campaign_id or ("demo-campaign" if self.s.mock_mode else "")
 
     def link(self, path: str) -> str:
         return f"{self.s.public_base_url}{path}"
@@ -66,16 +62,17 @@ def build_engine(settings: Settings | None = None, *, mock: bool | None = None, 
     db.create_all()
 
     if mock:
-        from .mocks import _COMPANIES, FakeApollo, FakeInstantly, FakeSignals, _slug
+        from .mocks import _COMPANIES, FakeApollo, FakeMail, FakeSignals, _slug
         apollo = FakeApollo()
-        instantly = FakeInstantly()
+        mail = FakeMail()
         linkedin = FakeSignals({_slug(c[0]) for c in _COMPANIES if c[5]})
     else:
         from .clients.apollo import ApolloClient
-        from .clients.instantly import InstantlyClient
+        from .clients.zoho import ZohoMailClient
         from .clients.linkedin import ApifySignals, NoSignals
         apollo = ApolloClient(s.apollo_api_key, s.apollo_people_search_path)
-        instantly = InstantlyClient(s.instantly_api_key, s.instantly_blocklist_path)
+        mail = ZohoMailClient(client_id=s.zoho_client_id, client_secret=s.zoho_client_secret,
+                              refresh_token=s.zoho_refresh_token, from_email=s.zoho_from_email, dc=s.zoho_dc)
         if s.linkedin_provider == "apify" and s.apify_token:
             linkedin = ApifySignals(s.apify_token, s.apify_profile_actor, s.apify_posts_actor, s.apify_input)
         elif s.linkedin_provider == "mock":
@@ -93,7 +90,7 @@ def build_engine(settings: Settings | None = None, *, mock: bool | None = None, 
             from .brain.claude import ClaudeBrain
             brain = ClaudeBrain(s)
 
-    eng = Engine(s=s, db=db, apollo=apollo, instantly=instantly, linkedin=linkedin, brain=brain,
+    eng = Engine(s=s, db=db, apollo=apollo, mail=mail, linkedin=linkedin, brain=brain,
                  notify=Notifier(s.slack_webhook_url), kb=KnowledgeBase(s.kb_dir))
     sync_suppression_file(eng)
     return eng

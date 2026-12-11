@@ -53,8 +53,6 @@ def cmd_doctor(a):
     from .kb import KnowledgeBase
     kb = KnowledgeBase(s.kb_dir)
     line("ok" if kb.chunks else "warn", f"knowledge base: {len(kb.chunks)} chunks, {kb.total_chars} chars")
-    line("ok" if s.webhook_secret and s.webhook_secret != "change-me-long-random-string" else "warn",
-         "WEBHOOK_SECRET set" if s.webhook_secret else "WEBHOOK_SECRET missing (webhook endpoint will refuse)")
     line("ok" if s.admin_password and s.admin_password != "change-me" else "warn", "ADMIN_PASSWORD set")
     line("ok" if s.slack_webhook_url else "warn", "Slack webhook " + ("set" if s.slack_webhook_url else "missing (alerts only in logs)"))
     if s.mock_mode:
@@ -83,28 +81,24 @@ def cmd_doctor(a):
             line("ok" if h.get("is_logged_in", True) else "FAIL", f"Apollo auth: {h}")
         except Exception as e:
             line("FAIL", f"Apollo: {e}")
-    # Instantly
-    if not (s.instantly_api_key and s.instantly_campaign_id):
-        line("FAIL", "INSTANTLY_API_KEY / INSTANTLY_CAMPAIGN_ID missing")
+    # Zoho Mail
+    need = {"ZOHO_CLIENT_ID": s.zoho_client_id, "ZOHO_CLIENT_SECRET": s.zoho_client_secret,
+            "ZOHO_REFRESH_TOKEN": s.zoho_refresh_token, "ZOHO_FROM_EMAIL": s.zoho_from_email}
+    if not all(need.values()):
+        line("FAIL", "Zoho Mail not configured, missing: " + ", ".join(k for k, v in need.items() if not v))
     else:
-        from .clients.instantly import InstantlyClient
+        from .clients.zoho import ZohoMailClient
         try:
-            c = InstantlyClient(s.instantly_api_key).get_campaign(s.instantly_campaign_id)
-            line("ok", f"Instantly campaign: {c.get('name')} (status {c.get('status')})")
-            for key, want, why in [("stop_on_reply", True, "sequence must stop when a human replies"),
-                                   ("stop_on_auto_reply", True, "OOO handling relies on this"),
-                                   ("open_tracking", False, "tracking pixels hurt cold deliverability"),
-                                   ("link_tracking", False, "tracked links hurt cold deliverability")]:
-                if key in c:
-                    line("ok" if bool(c[key]) == want else "warn", f"  {key}={c[key]} (want {want}: {why})")
-            blob = json.dumps(c.get("sequences") or [])
-            for var in ("subject_line", "email_step_1", "email_step_2"):
-                line("ok" if var in blob else "warn", f"  sequence uses {{{{{var}}}}}" if var in blob
-                     else f"  sequence does not reference {{{{{var}}}}} — see README 'Instantly campaign setup'")
-            if c.get("daily_limit"):
-                line("info", f"  campaign daily_limit={c['daily_limit']}")
+            z = ZohoMailClient(client_id=s.zoho_client_id, client_secret=s.zoho_client_secret,
+                               refresh_token=s.zoho_refresh_token, from_email=s.zoho_from_email, dc=s.zoho_dc)
+            line("ok", f"Zoho Mail connected: account {z.account_id}, sends as {s.zoho_from_email}")
         except Exception as e:
-            line("FAIL", f"Instantly: {e}")
+            line("FAIL", f"Zoho Mail: {e}")
+    line("ok" if s.sender_name else "warn", "SENDER_NAME set (used in the email signature)" if s.sender_name
+         else "SENDER_NAME missing: emails will be signed with the company only")
+    line("ok" if "localhost" not in s.public_base_url else "warn",
+         "PUBLIC_BASE_URL is public (unsubscribe links work)" if "localhost" not in s.public_base_url
+         else "PUBLIC_BASE_URL is localhost: emails will say 'reply unsubscribe' instead of a link")
     # LinkedIn
     if s.linkedin_provider == "apify":
         from .clients.linkedin import ApifySignals
@@ -190,8 +184,10 @@ def cmd_learn(a):
 
 
 def cmd_tick(a):
+    from .loops.inbox import poll_inbox
     from .loops.replies import process_pending_events, run_due_actions
     eng = _engine()
+    print(f"inbox: {poll_inbox(eng)}")
     print(f"events processed: {process_pending_events(eng)}; actions: {run_due_actions(eng)}")
 
 
@@ -253,26 +249,21 @@ def cmd_reject(a):
     print("rejected")
 
 
-SIM_SENDER = "test-inbox@tryzephico.example"  # stand-in sending inbox for simulated replies
 
 
 def cmd_simulate_reply(a):
-    from .loops.replies import ingest_webhook, process_event
     from sqlalchemy import select as _select
 
     from .db import Lead
+    from .loops.replies import ingest_event, process_event
     eng = _engine()
     with eng.db.session() as s:
         lead = s.scalar(_select(Lead).where(Lead.email == a.email.strip().lower()))
-        sender = lead.sender_account if lead else None
         first_subject = ((lead.copy or {}).get("subject_line") if lead else None) or "hello"
-    # A real Instantly webhook always names the inbox that received the reply; the simulator must too,
-    # or approved answers can't be threaded later ("missing eaccount").
-    payload = {"event_type": "reply_received", "lead_email": a.email, "reply_text": a.text,
-               "reply_subject": a.subject or f"Re: {first_subject}",
-               "email_id": a.email_id or f"sim-{abs(hash(a.text))}",
-               "email_account": a.eaccount or sender or SIM_SENDER}
-    ev, new = ingest_webhook(eng, payload)
+    payload = {"event_type": "reply_received", "lead_email": a.email, "text": a.text,
+               "subject": a.subject or f"Re: {first_subject}",
+               "email_id": a.email_id or f"sim-{abs(hash(a.text))}"}
+    ev, new = ingest_event(eng, payload)
     print("duplicate" if not new else process_event(eng, ev))
     for n in eng.notify.sent:
         print("NOTIFY:", n)
@@ -302,10 +293,7 @@ def cmd_circuit(a):
         print(json.dumps(state or {"open": False}, indent=2, default=str))
         return
     eng.db.kv_set("circuit_open", None)
-    print("circuit reset")
-    if a.resume and eng.campaign_id and not eng.s.dry_run:
-        eng.instantly.activate_campaign(eng.campaign_id)
-        print("campaign re-activated")
+    print("circuit reset: sending and sourcing can run again")
 
 
 def cmd_serve(a):
@@ -339,14 +327,14 @@ def main(argv: list[str] | None = None) -> int:
     x = sub.add_parser("process-lead", help="re-run scoring + copy for one lead")
     x.add_argument("id", type=int)
     x.set_defaults(fn=cmd_process)
-    x = sub.add_parser("push", help="push READY leads to Instantly")
+    x = sub.add_parser("push", help="start the email sequence for READY leads")
     x.add_argument("--id", type=int)
     x.set_defaults(fn=cmd_push)
     sub.add_parser("guardrails", help="run Loop D once").set_defaults(fn=cmd_guardrails)
     x = sub.add_parser("learn", help="recompute copy learnings")
     x.add_argument("--force", action="store_true")
     x.set_defaults(fn=cmd_learn)
-    sub.add_parser("tick", help="process pending webhooks + due actions").set_defaults(fn=cmd_tick)
+    sub.add_parser("tick", help="check the Zoho inbox, process replies + send due emails").set_defaults(fn=cmd_tick)
     x = sub.add_parser("leads", help="list leads")
     x.add_argument("--status")
     x.add_argument("--limit", type=int, default=50)
@@ -367,7 +355,6 @@ def main(argv: list[str] | None = None) -> int:
     x.add_argument("--text", required=True)
     x.add_argument("--subject")
     x.add_argument("--email-id")
-    x.add_argument("--eaccount")
     x.set_defaults(fn=cmd_simulate_reply)
     x = sub.add_parser("export-linkedin", help="CSV of LinkedIn connection notes for manual sending")
     x.add_argument("--out", default="linkedin-tasks.csv")
@@ -375,9 +362,8 @@ def main(argv: list[str] | None = None) -> int:
     x.set_defaults(fn=cmd_export_linkedin)
     x = sub.add_parser("circuit", help="circuit breaker status / reset")
     x.add_argument("action", choices=["status", "reset"])
-    x.add_argument("--resume", action="store_true", help="also re-activate the Instantly campaign")
     x.set_defaults(fn=cmd_circuit)
-    x = sub.add_parser("serve", help="run webhook server + scheduler")
+    x = sub.add_parser("serve", help="run the dashboard + scheduler")
     x.add_argument("--host", default="0.0.0.0")
     x.add_argument("--port", type=int, default=8000)
     x.set_defaults(fn=cmd_serve)

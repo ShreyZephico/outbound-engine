@@ -4,6 +4,7 @@ Endpoints used
   POST accounts.zoho.<dc>/oauth/v2/token                       refresh the 1-hour access token
   GET  mail.zoho.<dc>/api/accounts                              find the accountId
   POST /api/accounts/{id}/messages                              send an email
+  POST /api/accounts/{id}/messages/{messageId}                  reply inside an existing thread
   GET  /api/accounts/{id}/folders                               find the Inbox folder id
   GET  /api/accounts/{id}/messages/view?folderId=..             list inbox messages (newest first)
   GET  /api/accounts/{id}/folders/{fid}/messages/{mid}/content  read one message body
@@ -19,7 +20,7 @@ from typing import Any
 import httpx
 
 from .http import ApiError, HttpClient
-from .instantly import html_to_text, strip_quoted, text_to_html
+from ..textutil import html_to_text, strip_quoted, text_to_html
 
 log = logging.getLogger("outbound.zoho")
 
@@ -96,6 +97,25 @@ class ZohoMailClient:
         data = res.get("data") or {}
         return {"message_id": str(data.get("messageId") or ""), "raw": res}
 
+    def reply(self, *, reply_to: str | None, to: str, subject: str, text: str, html: bool = True) -> dict:
+        """Reply inside the thread of message `reply_to`; falls back to a plain send if Zoho refuses."""
+        if not reply_to:
+            return self.send(to=to, subject=subject, text=text, html=html)
+        body: dict[str, Any] = {
+            "action": "reply", "fromAddress": self.from_email, "toAddress": to, "subject": subject,
+            "content": text_to_html(text) if html else text,
+            "mailFormat": "html" if html else "plaintext", "askReceipt": "no",
+        }
+        try:
+            res = self._call("POST", f"/api/accounts/{self.account_id}/messages/{reply_to}", json=body)
+        except ApiError as e:
+            if e.status not in (400, 404):
+                raise
+            log.warning("threaded reply refused (%s); sending as a new message with the same subject", e.status)
+            return self.send(to=to, subject=subject, text=text, html=html)
+        data = res.get("data") or {}
+        return {"message_id": str(data.get("messageId") or ""), "raw": res}
+
     # ---------------------------------------------------------------- inbox
     def list_inbox(self, limit: int = 50, start: int = 1) -> list[dict]:
         res = self._call("GET", f"/api/accounts/{self.account_id}/messages/view",
@@ -114,7 +134,10 @@ class ZohoMailClient:
             })
         return out
 
-    def get_text(self, folder_id: str, message_id: str) -> str:
+    def get_raw(self, folder_id: str, message_id: str) -> str:
         res = self._call("GET", f"/api/accounts/{self.account_id}/folders/{folder_id}/messages/{message_id}/content")
-        content = (res.get("data") or {}).get("content") or ""
-        return strip_quoted(html_to_text(content))
+        return html_to_text((res.get("data") or {}).get("content") or "")
+
+    def get_text(self, folder_id: str, message_id: str) -> str:
+        """What the sender actually wrote, without the quoted history."""
+        return strip_quoted(self.get_raw(folder_id, message_id))

@@ -8,17 +8,13 @@ Output schemas differ between actors, so `_normalize_*` is deliberately tolerant
 from __future__ import annotations
 
 import logging
-from typing import Any, Protocol
+from typing import Any
 
 import httpx
 
 from .http import ApiError, HttpClient
 
 log = logging.getLogger("outbound.linkedin")
-
-
-class SignalProvider(Protocol):
-    def fetch(self, linkedin_url: str) -> dict[str, Any]: ...
 
 
 def _first(d: dict, *keys: str) -> Any:

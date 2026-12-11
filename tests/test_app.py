@@ -5,6 +5,8 @@ from sqlalchemy import select
 
 from outbound.app import create_app
 from outbound.db import Lead, LeadStatus, ScheduledAction
+from outbound.loops.inbox import poll_inbox
+from outbound.loops.replies import process_pending_events
 from outbound.loops.sourcing import run_sourcing
 
 AUTH = ("admin", "pw")
@@ -14,25 +16,48 @@ def client(eng):
     return TestClient(create_app(eng, start_scheduler=False))
 
 
-def test_health_and_webhook_auth(eng):
+def inbound(eng, email, text):
+    """A prospect replies: Zoho inbox -> poller -> engine."""
+    eng.mail.simulate_inbound(email, text)
+    if eng.db.kv_get("inbox_cursor_ms") is None:
+        eng.db.kv_set("inbox_cursor_ms", 0)
+    poll_inbox(eng)
+    process_pending_events(eng)
+
+
+def test_health_is_public_and_minimal(eng):
     with client(eng) as c:
-        assert c.get("/health").json()["ok"]
-        assert c.post("/webhooks/instantly", json={"event_type": "x"}).status_code == 401
-        r = c.post("/webhooks/instantly?secret=s3cret", json={"event_type": "unknown_evt", "id": "1"})
-        assert r.json() == {"accepted": 1, "duplicates": 0}
-        r = c.post("/webhooks/instantly", headers={"X-Webhook-Secret": "s3cret"}, json={"event_type": "unknown_evt", "id": "1"})
-        assert r.json() == {"accepted": 0, "duplicates": 1}
+        assert c.get("/health").json() == {"ok": True}
+        assert c.post("/webhooks/instantly", json={}).status_code in (404, 405)  # the old webhook is gone
 
 
-def test_webhook_processes_reply_in_background(eng):
+def test_unsubscribe_link_is_public_and_works(eng):
+    from outbound.loops.sending import unsub_token
+    run_sourcing(eng, limit=1)
+    with eng.db.session() as s:
+        email = s.scalars(select(Lead.email).where(Lead.status == LeadStatus.QUEUED)).first()
+    tok = unsub_token(eng, email)
+    with client(eng) as c:  # no login: recipients are not users
+        page = c.get(f"/u/{tok}")
+        assert page.status_code == 200 and "Unsubscribe" in page.text and email in page.text
+        with eng.db.session() as s:
+            assert s.scalar(select(Lead).where(Lead.email == email)).status == LeadStatus.QUEUED  # GET alone changes nothing
+        assert "unsubscribed" in c.post(f"/u/{tok}").text
+        assert "not valid" in c.get("/u/garbage").text
+    with eng.db.session() as s:
+        assert s.scalar(select(Lead).where(Lead.email == email)).status == LeadStatus.DO_NOT_CONTACT
+        assert [a.status for a in s.scalars(select(ScheduledAction).where(ScheduledAction.kind == "seq_email"))] == ["cancelled"]
+
+
+def test_reply_in_zoho_inbox_reaches_dashboard(eng):
     run_sourcing(eng)
     with eng.db.session() as s:
         email = s.scalars(select(Lead.email).where(Lead.status == LeadStatus.QUEUED)).first()
-    payload = eng.instantly.simulate_inbound(email, "Please remove me")
-    with client(eng) as c:
-        assert c.post("/webhooks/instantly?secret=s3cret", json=payload).json()["accepted"] == 1
+    inbound(eng, email, "Please remove me")
     with eng.db.session() as s:
         assert s.scalar(select(Lead).where(Lead.email == email)).status == LeadStatus.DO_NOT_CONTACT
+    with client(eng) as c:
+        assert "Please remove me" in c.get("/replies", auth=AUTH).text
 
 
 def test_dashboard_requires_auth_and_approval_with_csrf(eng):
@@ -42,11 +67,11 @@ def test_dashboard_requires_auth_and_approval_with_csrf(eng):
         email = s.scalars(select(Lead.email).where(Lead.status == LeadStatus.QUEUED)).first()
     with client(eng) as c:
         assert c.get("/review").status_code == 401
-        c.post("/webhooks/instantly?secret=s3cret", json=eng.instantly.simulate_inbound(email, "Does it integrate with HubSpot?"))
+        inbound(eng, email, "Does it integrate with HubSpot?")
         page = c.get("/review", auth=AUTH)
         assert page.status_code == 200 and "Your to-do" in page.text and "/approvals/" in page.text
         with eng.db.session() as s:
-            aid = s.scalar(select(ScheduledAction.id))
+            aid = s.scalar(select(ScheduledAction.id).where(ScheduledAction.kind == "send_reply"))
         ap = c.get(f"/approvals/{aid}", auth=AUTH)
         token = re.search(r"name=csrf value='([0-9a-f]+)'", ap.text).group(1)
         assert c.post(f"/approvals/{aid}", auth=AUTH, data={"action": "approve", "body": "x", "csrf": "bad"}).status_code == 403
@@ -74,8 +99,7 @@ def test_leads_sorting_and_followups_page(eng):
         ql = s.scalars(select(Lead).where(Lead.status == LeadStatus.QUEUED)).first()
         email, name = ql.email, ql.full_name
     with client(eng) as c:
-        c.post("/webhooks/instantly?secret=s3cret",
-               json=eng.instantly.simulate_inbound(email, "Not right now, please check back 2027-03-01."))
+        inbound(eng, email, "Not right now, please check back 2027-03-01.")
         # every sort key works in both directions, and fit sorts high -> low
         for key in ("name", "company", "status", "fit", "angle", "followup", "updated", "added"):
             for d in ("asc", "desc"):
@@ -99,7 +123,7 @@ def test_replies_page_shows_next_step(eng):
     with client(eng) as c:
         for em, text in zip(emails, ["Not right now, please check back 2027-03-01.",
                                      "Does it integrate with HubSpot?", "Please unsubscribe me."]):
-            c.post("/webhooks/instantly?secret=s3cret", json=eng.instantly.simulate_inbound(em, text))
+            inbound(eng, em, text)
         txt = c.get("/replies", auth=AUTH).text
         assert "Next step" in txt and "Follow-up on" in txt and "Draft waiting for your approval" in txt
         assert "Blocked for good" in txt

@@ -2,10 +2,13 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from outbound.db import Company, Lead, LeadStatus, ScheduledAction, Suppression
+from outbound.db import AuditLog, Company, Lead, LeadStatus, Message, ScheduledAction, Suppression
 from outbound.loops.guardrails import run_guardrails
-from outbound.loops.replies import approve_action, ingest_webhook, process_event, run_due_actions
-from outbound.loops.sourcing import run_sourcing
+from outbound.loops.inbox import poll_inbox
+from outbound.loops.replies import (approve_action, ingest_event, process_event, process_pending_events,
+                                    run_due_actions)
+from outbound.loops.sending import SEQ, daily_cap
+from outbound.loops.sourcing import push_lead, run_sourcing
 
 
 def queued(eng):
@@ -14,10 +17,26 @@ def queued(eng):
 
 
 def reply(eng, email, text):
-    p = eng.instantly.simulate_inbound(email, text)
-    ev, new = ingest_webhook(eng, p)
-    assert new
-    return process_event(eng, ev), p
+    """A prospect answers: it lands in the (fake) Zoho inbox, the poller picks it up, the engine processes it."""
+    eng.mail.simulate_inbound(email, text)
+    if eng.db.kv_get("inbox_cursor_ms") is None:
+        eng.db.kv_set("inbox_cursor_ms", 0)  # the fake inbox counts from 1000; a real server starts from "now"
+    poll_inbox(eng)
+    return process_pending_events(eng)
+
+
+def sourced(eng, **kw):
+    """Source leads, then park their email-sequence actions so reply tests only see reply actions."""
+    st = run_sourcing(eng, **kw)
+    with eng.db.session() as s:
+        for a in s.scalars(select(ScheduledAction).where(ScheduledAction.kind == SEQ)):
+            a.status = "parked"
+    return st
+
+
+def seq_actions(eng):
+    with eng.db.session() as s:
+        return s.scalars(select(ScheduledAction).where(ScheduledAction.kind == SEQ).order_by(ScheduledAction.id)).all()
 
 
 def lead(eng, email):
@@ -28,15 +47,14 @@ def lead(eng, email):
 def test_sourcing_qualifies_dedupes_and_pages(eng):
     st = run_sourcing(eng)
     assert st["leads_created"] == 10 and st["pushed"] >= 5 and st["discarded"] >= 1
-    assert len(eng.instantly.leads) == st["pushed"]
-    cv = next(iter(eng.instantly.leads.values()))["custom_variables"]
-    assert {"subject_line", "email_step_1", "email_step_2", "email_step_3"} <= set(cv)
-    assert "<br><br>" in cv["email_step_1"]  # html body format
+    acts = seq_actions(eng)
+    assert len(acts) == st["pushed"] and all(a.payload["step"] == 1 and a.status == "pending" for a in acts)
+    assert eng.mail.sent == []  # queued, not sent yet: emails go out inside the prospect's business hours
     page_after = eng.db.kv_get("apollo_org_page")
     assert page_after == 2  # one 25-org page consumed
     n_calls = len(eng.apollo.calls)
     eng.clock[0] += timedelta(days=1)
-    st2 = run_sourcing(eng, limit=5)
+    run_sourcing(eng, limit=5)
     # v1 bug: re-reading page 1 daily means every org is a duplicate. v2 continues from the saved page.
     next_org_call = next(c for c in eng.apollo.calls[n_calls:] if c[0] == "orgs")
     assert next_org_call == ("orgs", page_after)
@@ -48,7 +66,7 @@ def test_sourcing_qualifies_dedupes_and_pages(eng):
 def test_dry_run_never_pushes(eng):
     eng.s.dry_run = True
     st = run_sourcing(eng, limit=6)
-    assert st["pushed"] == 0 and eng.instantly.leads == {}
+    assert st["pushed"] == 0 and seq_actions(eng) == []
     with eng.db.session() as s:
         assert s.scalars(select(Lead).where(Lead.status == LeadStatus.READY)).first() is not None
 
@@ -62,11 +80,13 @@ def test_suppressed_domain_skipped(eng):
 
 
 def test_reply_routing_end_to_end(eng):
-    run_sourcing(eng)
+    sourced(eng)
     q = queued(eng)
     e = [l.email for l in q]
     reply(eng, e[0], "Please unsubscribe me.")
-    assert lead(eng, e[0]).status == LeadStatus.DO_NOT_CONTACT and e[0] in eng.instantly.blocked
+    assert lead(eng, e[0]).status == LeadStatus.DO_NOT_CONTACT
+    with eng.db.session() as s:
+        assert s.scalar(select(Suppression).where(Suppression.value == e[0]))
     reply(eng, e[1], "I am out of office until 2026-12-14.")
     assert lead(eng, e[1]).status == LeadStatus.OOO
     reply(eng, e[2], "Does it integrate with HubSpot? How long is setup?")
@@ -80,105 +100,118 @@ def test_reply_routing_end_to_end(eng):
     assert run_due_actions(eng) == []
     eng.clock[0] += timedelta(hours=2)
     assert run_due_actions(eng) == ["sent"]
-    assert eng.instantly.sent_replies[-1]["to"] == e[2]
+    assert eng.mail.sent[-1]["to"] == e[2]
     assert lead(eng, e[2]).status == LeadStatus.INFO_REPLIED
 
     # a follow-up message in a human-owned thread is never auto-handled
-    status, _ = reply(eng, e[3], "Also, what does it cost?")
+    reply(eng, e[3], "Also, what does it cost?")
     assert any("human-owned thread" in n for n in eng.notify.sent)
 
     # OOO re-engagement fires the business day after return
     eng.clock[0] = datetime(2026, 12, 15, 22, 0)
     assert "sent" in run_due_actions(eng)
-    assert eng.instantly.sent_replies[-1]["to"] == e[1]
+    assert eng.mail.sent[-1]["to"] == e[1]
 
 
 def test_new_reply_cancels_pending_send(eng):
-    run_sourcing(eng)
+    sourced(eng)
     e = queued(eng)[0].email
     reply(eng, e, "Does it integrate with HubSpot?")
     reply(eng, e, "Actually never mind, not interested.")
     with eng.db.session() as s:
-        acts = s.scalars(select(ScheduledAction)).all()
+        acts = s.scalars(select(ScheduledAction).where(ScheduledAction.kind == "send_reply")).all()
     assert [a.status for a in acts] == ["cancelled"]
     eng.clock[0] += timedelta(hours=3)
-    assert run_due_actions(eng) == [] and eng.instantly.sent_replies == []
+    assert run_due_actions(eng) == [] and eng.mail.sent == []
 
 
 def test_approval_flow_when_auto_reply_off(eng):
     eng.s.auto_reply_enabled = False
-    run_sourcing(eng)
+    sourced(eng)
     e = queued(eng)[0].email
     reply(eng, e, "Does it integrate with HubSpot?")
     with eng.db.session() as s:
-        a = s.scalar(select(ScheduledAction))
+        a = s.scalar(select(ScheduledAction).where(ScheduledAction.kind == "send_reply"))
     assert a.status == "awaiting_approval"
     eng.clock[0] += timedelta(hours=5)
     assert run_due_actions(eng) == []  # never sends unapproved
     approve_action(eng, a.id, "Hi,\n\nYes - HubSpot is native. Want a walkthrough?")
     assert run_due_actions(eng) == ["sent"]
-    assert eng.instantly.sent_replies[-1]["text"].startswith("Hi,\n\nYes - HubSpot")
+    assert eng.mail.sent[-1]["text"].startswith("Hi,\n\nYes - HubSpot")
 
 
 def test_low_confidence_goes_to_human(eng):
-    run_sourcing(eng)
+    sourced(eng)
     e = queued(eng)[0].email
     reply(eng, e, "hmm")
     assert lead(eng, e).status == LeadStatus.REPLIED
     assert any("Needs a human" in n for n in eng.notify.sent)
 
 
-def test_duplicate_webhook_and_unknown_lead(eng):
-    p = {"event_type": "reply_received", "lead_email": "ghost@nowhere.example", "reply_text": "hi", "email_id": "x1"}
-    ev, new = ingest_webhook(eng, p)
+def test_duplicate_event_and_unknown_lead(eng):
+    p = {"event_type": "reply_received", "lead_email": "ghost@nowhere.example", "text": "hi", "email_id": "x1"}
+    ev, new = ingest_event(eng, p)
     assert new and process_event(eng, ev) == "done"
-    assert ingest_webhook(eng, p) == (None, False)
+    assert ingest_event(eng, p) == (None, False)
     assert any("unknown address" in n for n in eng.notify.sent)
 
 
 def test_bounce_event_suppresses(eng):
-    run_sourcing(eng)
+    sourced(eng)
     e = queued(eng)[0].email
-    ev, _ = ingest_webhook(eng, {"event_type": "email_bounced", "lead_email": e, "id": "b1"})
+    ev, _ = ingest_event(eng, {"event_type": "email_bounced", "lead_email": e, "email_id": "b1"})
     process_event(eng, ev)
     assert lead(eng, e).status == LeadStatus.BOUNCED
     with eng.db.session() as s:
         assert s.scalar(select(Suppression).where(Suppression.value == e))
 
 
-def test_circuit_breaker_pauses_and_blocks_sourcing(eng):
-    eng.instantly.analytics_override = {"sent": 200, "bounced": 9, "unsubscribed": 0, "replies": 2}
+def _fake_history(eng, sent, bounced):
+    sourced(eng, limit=1)
+    with eng.db.session() as s:
+        lid = s.scalar(select(Lead.id))
+        s.add_all([Message(lead_id=lid, direction="out", step=1, text="x", at=eng.now()) for _ in range(sent)])
+        s.add_all([AuditLog(event="bounced", at=eng.now()) for _ in range(bounced)])
+
+
+def test_circuit_breaker_stops_sending_and_sourcing(eng):
+    _fake_history(eng, sent=200, bounced=9)
     g = run_guardrails(eng)
-    assert g["tripped"] and eng.instantly.campaign_status == "paused"
+    assert g["tripped"] and eng.db.kv_get("circuit_open")
     assert run_sourcing(eng)["skipped"] == "circuit_open"
+    # emails already scheduled are held back while the breaker is open
+    with eng.db.session() as s:
+        a = ScheduledAction(kind=SEQ, lead_id=queued(eng)[0].id, run_at=eng.now(), status="pending", payload={"step": 2})
+        s.add(a)
+    assert run_due_actions(eng) == ["paused"] and eng.mail.sent == []
 
 
 def test_breaker_needs_minimum_sample(eng):
-    eng.instantly.analytics_override = {"sent": 20, "bounced": 3, "unsubscribed": 0, "replies": 0}
+    _fake_history(eng, sent=20, bounced=3)
     g = run_guardrails(eng)
-    assert g["tripped"] == [] and eng.instantly.campaign_status == "active"
+    assert g["tripped"] == [] and not eng.db.kv_get("circuit_open")
 
 
 def test_failed_send_retries_then_alerts(eng):
-    run_sourcing(eng)
+    sourced(eng)
     e = queued(eng)[0].email
     reply(eng, e, "Does it integrate with HubSpot?")
 
     def boom(**kw):
-        raise RuntimeError("instantly down")
-    eng.instantly.reply = boom
+        raise RuntimeError("zoho down")
+    eng.mail.reply = boom
     for _ in range(3):
         eng.clock[0] += timedelta(hours=2)
         run_due_actions(eng)
     with eng.db.session() as s:
-        assert s.scalar(select(ScheduledAction)).status == "failed"
+        assert s.scalar(select(ScheduledAction).where(ScheduledAction.kind == "send_reply")).status == "failed"
     assert any("failed 3x" in n for n in eng.notify.sent)
 
 
 def test_not_now_followup_waits_for_approval_then_sends(eng):
     """'Not now' -> follow-up on the date they asked -> Claude drafts it -> waits for a human -> sends."""
     eng.s.auto_reply_enabled = False
-    run_sourcing(eng)
+    sourced(eng)
     e = queued(eng)[0].email
     reply(eng, e, "Not right now, please check back 2027-03-01.")
     assert lead(eng, e).status == LeadStatus.NOT_NOW
@@ -191,26 +224,26 @@ def test_not_now_followup_waits_for_approval_then_sends(eng):
     eng.clock[0] = run_at - timedelta(minutes=1)
     assert run_due_actions(eng) == []
     # on the date: Claude writes the draft, but it waits for approval (nothing sent)
-    sent_before = len(eng.instantly.sent_replies)
+    sent_before = len(eng.mail.sent)
     eng.clock[0] = run_at + timedelta(minutes=1)
     assert run_due_actions(eng) == ["awaiting_approval"]
     with eng.db.session() as s:
         a = s.get(ScheduledAction, aid)
         assert a.status == "awaiting_approval" and a.payload["body"]
-    assert len(eng.instantly.sent_replies) == sent_before
+    assert len(eng.mail.sent) == sent_before
     assert any("Re-engagement draft ready" in n for n in eng.notify.sent)
 
-    # after a human approves, it goes out in the same thread and the lead is back in the campaign
+    # after a human approves, it goes out in the same thread and the lead is back in the sequence
     approve_action(eng, aid, None)
     eng.clock[0] += timedelta(hours=3)
     assert run_due_actions(eng) == ["sent"]
-    assert eng.instantly.sent_replies[-1]["to"] == e
+    assert eng.mail.sent[-1]["to"] == e
     assert lead(eng, e).status == LeadStatus.QUEUED
 
 
 def test_reply_before_followup_date_cancels_it(eng):
     eng.s.auto_reply_enabled = False
-    run_sourcing(eng)
+    sourced(eng)
     e = queued(eng)[0].email
     reply(eng, e, "Not right now, please check back 2027-03-01.")
     reply(eng, e, "Actually, let's talk - can we book a call Friday?")
@@ -230,3 +263,104 @@ def test_daily_jobs_run_on_india_time(eng):
     assert eng.db.kv_get("last_run_sourcing") is None  # 05:59 IST: too early
     sch._daily("sourcing", "06:00", lambda: ran.append(1), dt(2026, 12, 8, 6, 0, tzinfo=ZoneInfo("Asia/Kolkata")))
     assert eng.db.kv_get("last_run_sourcing") == "2026-12-08"
+
+
+# ------------------------------------------------------------------ the email sequence (Zoho)
+def _run_until(eng, cond, hours=3, max_steps=200):
+    for _ in range(max_steps):
+        if cond():
+            return
+        eng.clock[0] += timedelta(hours=hours)
+        run_due_actions(eng)
+    raise AssertionError("condition never became true")
+
+
+def test_sequence_sends_three_emails_in_one_thread_then_stops(eng):
+    run_sourcing(eng, limit=1)
+    lid = queued(eng)[0].id
+    _run_until(eng, lambda: len(eng.mail.sent) == 3)
+    first, second, third = eng.mail.sent
+    assert first["reply_to"] is None and second["reply_to"] == first["id"] and third["reply_to"] == second["id"]
+    assert second["subject"].startswith("Re: ") and third["subject"] == second["subject"]
+    for m in eng.mail.sent:  # every email carries the signature and an unsubscribe line
+        assert "unsubscribe" in m["text"].lower() and "Acme Pipeline" in m["text"]
+    with eng.db.session() as s:
+        steps = s.scalars(select(Message.step).where(Message.lead_id == lid, Message.direction == "out")
+                          .order_by(Message.id)).all()
+        acts = s.scalars(select(ScheduledAction).where(ScheduledAction.kind == SEQ)).all()
+    assert steps == [1, 2, 3] and all(a.status == "done" for a in acts) and len(acts) == 3
+    eng.clock[0] += timedelta(days=30)
+    assert run_due_actions(eng) == [] and len(eng.mail.sent) == 3  # nothing after email 3
+
+
+def test_reply_stops_the_sequence(eng):
+    run_sourcing(eng, limit=1)
+    e = queued(eng)[0].email
+    _run_until(eng, lambda: len(eng.mail.sent) == 1)
+    reply(eng, e, "Not interested, thanks.")
+    eng.clock[0] += timedelta(days=30)
+    run_due_actions(eng)
+    assert len(eng.mail.sent) == 1
+    assert [a.status for a in seq_actions(eng)] == ["done", "cancelled"]
+
+
+def test_emails_wait_for_prospect_business_hours(eng):
+    eng.clock[0] = datetime(2026, 12, 5, 12, 0)  # Saturday
+    run_sourcing(eng, limit=3)
+    assert run_due_actions(eng) == [] or set(run_due_actions(eng)) <= {"deferred"}
+    assert eng.mail.sent == []
+
+
+def test_daily_cap_and_warmup(eng):
+    assert daily_cap(eng) == eng.s.send_start_limit
+    eng.db.kv_set("first_send_date", (eng.now().date() - timedelta(days=4)).isoformat())
+    assert daily_cap(eng) == eng.s.send_start_limit + 4 * eng.s.send_ramp_per_day
+    eng.db.kv_set("first_send_date", (eng.now().date() - timedelta(days=400)).isoformat())
+    assert daily_cap(eng) == eng.s.daily_send_limit
+    eng.db.kv_set("first_send_date", None)
+    eng.s.send_start_limit = 2
+    run_sourcing(eng)
+    eng.clock[0] += timedelta(hours=26)
+    results = run_due_actions(eng, limit=50)
+    assert results.count("sent") <= 2 and "capped" in results
+    assert len(eng.mail.sent) <= 2
+
+
+def test_dry_run_sends_nothing_but_records_the_plan(eng):
+    eng.s.dry_run = True
+    run_sourcing(eng, limit=2)
+    with eng.db.session() as s:
+        lid = s.scalars(select(Lead.id).where(Lead.status == LeadStatus.READY)).first()
+    push_lead(eng, lid)
+    _run_until(eng, lambda: any(a.status == "done" for a in seq_actions(eng)))
+    assert eng.mail.sent == []
+    with eng.db.session() as s:
+        m = s.scalar(select(Message))
+    assert m.dry_run and m.step == 1 and m.provider_id is None
+
+
+def test_inbox_poller_only_reads_prospects_and_bounces(eng):
+    sourced(eng, limit=2)
+    a, b = [l.email for l in queued(eng)]
+    eng.mail.simulate_inbound("old@history.example", "an old email")
+    assert poll_inbox(eng)["started"]            # first run: remember "now", ingest no history
+    eng.db.kv_set("inbox_cursor_ms", 0)
+    eng.mail.inbox.clear()
+    eng.mail.simulate_inbound("boss@zephico.com", "payslip, private")            # not a prospect: never read
+    eng.mail.simulate_inbound(a, "Please unsubscribe me")                          # a prospect
+    eng.mail.simulate_inbound("x", f"Delivery to {b} failed: 550 user unknown",
+                              subject="Undelivered Mail Returned to Sender", sender="mailer-daemon@zoho.in")
+    out = poll_inbox(eng)
+    assert out == {"new": 3, "replies": 1, "bounces": 1}
+    process_pending_events(eng)
+    assert lead(eng, a).status == LeadStatus.DO_NOT_CONTACT and lead(eng, b).status == LeadStatus.BOUNCED
+    assert poll_inbox(eng)["new"] == 0           # the same mail is never processed twice
+    with eng.db.session() as s:
+        assert s.scalars(select(Message.text).where(Message.direction == "in")).all() == ["Please unsubscribe me"]
+
+
+def test_unsubscribe_link_token(eng):
+    from outbound.loops.sending import unsub_email_from_token, unsub_token
+    t = unsub_token(eng, "Bob@X.com")
+    assert unsub_email_from_token(eng, t) == "bob@x.com"
+    assert unsub_email_from_token(eng, t[:-2] + "zz") is None and unsub_email_from_token(eng, "garbage") is None

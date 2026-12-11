@@ -82,7 +82,7 @@ STATUS = {
     "COPY_FAILED": ("Copy failed", "red", "Claude's copy failed QA twice"),
     "READY": ("Ready", "blue", "Copy written, waiting for your review"),
     "REJECTED": ("Rejected", "slate", "You rejected it in review"),
-    "QUEUED": ("In campaign", "indigo", "Pushed to Instantly; the sequence is running"),
+    "QUEUED": ("Emailing", "indigo", "In the 3-email sequence; stops by itself when they reply"),
     "REPLIED": ("Replied", "teal", "Replied; handled automatically"),
     "INFO_REPLY_PENDING": ("Answer pending", "amber", "Asked a question; draft answer waiting"),
     "INFO_REPLIED": ("Answered", "teal", "Their question was answered"),
@@ -113,6 +113,7 @@ ANGLE = {
 # scheduled actions: kind -> (title, icon, one-line explanation)
 ACTION_KIND = {
     "send_reply": ("Reply to their message", "send", "Claude's answer to their reply, sent in the same email thread."),
+    "seq_email": ("Send sequence email", "send", "One of the 3 cold emails, sent in the prospect's business hours."),
     "reengage": ("Follow up again", "clock", "A fresh, short email in the same thread when the time they asked for comes."),
 }
 # action status -> (label, tone)

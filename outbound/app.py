@@ -1,4 +1,4 @@
-"""FastAPI app: Instantly webhook receiver, review dashboard, approval pages, stats, LinkedIn task export."""
+"""FastAPI app: review dashboard, approval pages, public unsubscribe page, stats, LinkedIn task export."""
 from __future__ import annotations
 
 import base64
@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Request
+from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import desc, func, or_, select
@@ -25,7 +25,8 @@ from sqlalchemy import desc, func, or_, select
 from . import ui
 from .db import AuditLog, Company, Lead, LeadStatus, Reply, ScheduledAction, Suppression
 from .engine import Engine, build_engine
-from .loops.replies import approve_action, ingest_webhook, process_event, reject_action
+from .loops.replies import approve_action, ingest_event, process_event, reject_action
+from .loops.sending import SEQ, daily_cap, sent_today, unsub_email_from_token
 from .loops.sourcing import push_lead
 
 log = logging.getLogger("outbound.app")
@@ -170,27 +171,36 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         # public uptime check only: says nothing about how the system is set up (that's on /system)
         return {"ok": True}
 
-    @app.post("/webhooks/instantly")
-    async def instantly_webhook(request: Request, bg: BackgroundTasks, e: Engine = Depends(engine)):
-        supplied = request.headers.get("x-webhook-secret") or request.query_params.get("secret") or ""
-        if e.s.webhook_secret:
-            if not hmac.compare_digest(supplied, e.s.webhook_secret):
-                raise HTTPException(401, "bad webhook secret")
-        elif not e.s.mock_mode:
-            raise HTTPException(503, "Set WEBHOOK_SECRET before exposing this endpoint")
-        body = await request.json()
-        items = body if isinstance(body, list) else [body]
-        accepted = dupes = 0
-        for p in items:
-            if not isinstance(p, dict):
-                continue
-            ev_id, new = ingest_webhook(e, p)
-            if new:
-                accepted += 1
-                bg.add_task(process_event, e, ev_id)
-            else:
-                dupes += 1
-        return {"accepted": accepted, "duplicates": dupes}
+    def _unsub_page(e: Engine, title: str, msg: str, button: str = "") -> HTMLResponse:
+        company = E((e.s.offer or {}).get("company_name", ""))
+        return HTMLResponse(
+            '<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{E(title)}</title><body style="font-family:system-ui,sans-serif;background:#f6f6fb;margin:0;'
+            'display:grid;place-items:center;min-height:100vh"><div style="background:#fff;padding:36px 40px;'
+            'border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.08);max-width:420px;text-align:center">'
+            f'<h2 style="margin:0 0 10px">{E(title)}</h2><p style="color:#555;line-height:1.5">{msg}</p>{button}'
+            f'<p style="color:#999;font-size:12px;margin-top:22px">{company}</p></div></body>')
+
+    @app.get("/u/{token}", response_class=HTMLResponse)
+    def unsubscribe_page(token: str, e: Engine = Depends(engine)):
+        email = unsub_email_from_token(e, token)
+        if not email:
+            return _unsub_page(e, "Link not valid", "This unsubscribe link is not valid. Reply to the email with the word "
+                               "&ldquo;unsubscribe&rdquo; and we will remove you.")
+        return _unsub_page(e, "Unsubscribe", f"Stop all emails to <b>{E(email)}</b>?",
+                           '<form method="post"><button style="background:#5b3df5;color:#fff;border:0;border-radius:8px;'
+                           'padding:12px 22px;font-size:15px;cursor:pointer">Yes, unsubscribe me</button></form>')
+
+    @app.post("/u/{token}", response_class=HTMLResponse)
+    def unsubscribe_do(token: str, e: Engine = Depends(engine)):
+        email = unsub_email_from_token(e, token)
+        if not email:
+            return _unsub_page(e, "Link not valid", "This unsubscribe link is not valid.")
+        ev, new = ingest_event(e, {"event_type": "lead_unsubscribed", "lead_email": email, "email_id": f"unsub:{email}"})
+        if new:
+            process_event(e, ev)
+        return _unsub_page(e, "You are unsubscribed", "You will not receive any more emails from us. Sorry to bother you.")
 
     # ------------------------------------------------------------------ helpers
     def page(e: Engine, *, title: str, active: str, body: str, msg: str | None = None,
@@ -412,7 +422,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             appr.sort(key=lambda x: 0 if (x[1] and x[1].status == LeadStatus.HANDED_OFF) else 1)
             replies = s.execute(select(Reply, Lead).join(Lead, Reply.lead_id == Lead.id, isouter=True)
                                 .order_by(desc(Reply.created_at)).limit(6)).all()
-            n_replies = s.scalar(select(func.count()).select_from(Reply)) or 0
+            s.scalar(select(func.count()).select_from(Reply)) or 0
 
             upcoming = s.scalars(select(ScheduledAction).where(ScheduledAction.status == "pending")
                                  .order_by(ScheduledAction.run_at).limit(3)).all()
@@ -467,7 +477,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             for a, l in up:
                 if not l:
                     continue
-                what = "Follow-up email" if a.kind == "reengage" else "Send approved reply"
+                what = {"reengage": "Follow-up email", SEQ: f"Email {a.payload.get('step', 1)}"}.get(a.kind, "Send approved reply")
                 up_rows.append(f'<a class="up-row" href="/approvals/{a.id}"><span class="todo-ic t-indigo" style="width:34px;height:34px">'
                                f'{ui.icon("calendar" if a.kind == "reengage" else "send", 16)}</span>'
                                f'<span style="flex:1;min-width:0"><b>{E(what)} · {E(l.full_name or l.email)}</b>'
@@ -494,7 +504,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                              action='<a class="btn btn-ghost btn-sm" href="/replies">See all</a>')
                 + ui.section("Coming up", up_html, sub="What the engine does next, on its own.")
                 + '</div>'
-                + (f'<div id="ready"></div>' + ui.section("New leads to check", f'<div class="stack">{ready_html}</div>',
+                + ('<div id="ready"></div>' + ui.section("New leads to check", f'<div class="stack">{ready_html}</div>',
                    count=len(ready), sub="Read each email. Push starts the email sequence; Reject drops the lead.")
                    if ready else ""))
         return page(e, title="Dashboard", active="dashboard", body=body, msg=msg, tone=tone)
@@ -692,14 +702,14 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
     def push(lead_id: int, csrf: str = Form(""), next: str = Form(""), e: Engine = Depends(admin)):
         check_csrf(e, csrf)
         dest = safe_next(next)
-        if not e.campaign_id:
-            return back(dest, "Can't push yet: INSTANTLY_CAMPAIGN_ID is not set in .env.", "red")
+        if not e.s.mock_mode and not (e.s.zoho_refresh_token and e.s.zoho_from_email):
+            return back(dest, "Can't start emailing yet: connect Zoho Mail in .env first (see README).", "red")
         try:
             push_lead(e, lead_id)
         except Exception as ex:  # surface API/state errors to the user instead of a 500
             log.exception("push failed")
             return back(dest, f"Push failed: {ex}", "red")
-        return back(dest, "Lead pushed to the Instantly campaign.")
+        return back(dest, "Email sequence started. Email 1 will go out in the prospect's business hours." + (" (test mode: nothing is really sent)" if e.s.dry_run else ""))
 
     @app.post("/leads/{lead_id}/reject")
     def reject_lead(lead_id: int, csrf: str = Form(""), next: str = Form(""), e: Engine = Depends(admin)):
@@ -726,7 +736,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                 ScheduledAction.kind == "reengage", ScheduledAction.status.in_(["pending", "running"]))) or 0
             appr.sort(key=lambda x: 0 if (x[1] and x[1].status == LeadStatus.HANDED_OFF) else 1)
             sched = s.scalars(select(ScheduledAction).where(ScheduledAction.status.in_(["pending", "running"]),
-                                                            ScheduledAction.kind != "reengage")
+                                                            ScheduledAction.kind == "send_reply")
                               .order_by(ScheduledAction.run_at).limit(50)).all()
             last_msg = {}
             for a, l in appr:
@@ -798,9 +808,9 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                       f'{ui.icon("sparkles", 16)} Claude\'s read</h3>'
                       f'<div>{ui.intent_badge(cls.get("intent"), cls.get("confidence"))}</div>'
                       f'<p class="small" style="margin:10px 0 0;color:var(--text-2)">{E(cls.get("summary", ""))}</p>'
-                      + (f'<div class="field" style="margin-top:12px">Questions asked</div><ul class="small" style="margin:0;padding-left:18px">'
+                      + ('<div class="field" style="margin-top:12px">Questions asked</div><ul class="small" style="margin:0;padding-left:18px">'
                          + "".join(f"<li>{E(q)}</li>" for q in questions) + "</ul>" if questions else "")
-                      + (f'<div class="field" style="margin-top:12px">Flags</div><div class="flag-list">'
+                      + ('<div class="field" style="margin-top:12px">Flags</div><div class="flag-list">'
                          + "".join(ui.chip(f, "amber") for f in flags) + "</div>" if flags else "") + "</div>")
             msg_html = (f'<div class="card card-pad"><div class="field">Their message · {ui.ago(last.created_at, now) if last else ""}</div>'
                         f'<blockquote class="quote">{E(last.text if last else "")}</blockquote></div>')
@@ -863,8 +873,8 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             # the action each reply produced (draft, follow-up, ...), matched on the reply's email id
             by_reply: dict[str, ScheduledAction] = {}
             for a in s.scalars(select(ScheduledAction).order_by(ScheduledAction.id)):
-                if a.payload.get("reply_to_uuid"):
-                    by_reply[a.payload["reply_to_uuid"]] = a
+                if a.payload.get("reply_to"):
+                    by_reply[a.payload["reply_to"]] = a
             items = []
             for r, l in rows:
                 html_next, bucket = _reply_next(r, l, by_reply.get(r.email_id or ""), now, e.s.dry_run)
@@ -903,7 +913,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                  'and what happens next. Click a card below to show only those.</p>')
         body = intro + summary + filters + (
             ui.table(["From", "Type", "Their message", "Next step", "When"], table_rows) if table_rows
-            else f'<div class="card">{ui.empty("No replies here", "Try another filter. Replies arrive from Instantly in real time.", "message")}</div>')
+            else f'<div class="card">{ui.empty("No replies here", "Try another filter. Replies appear here within a couple of minutes of reaching your Zoho inbox.", "message")}</div>')
         return page(e, title="Replies", active="replies", body=body)
 
     # ----------------------------------------------------------- system
@@ -935,6 +945,16 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                     f'<dt>Lead buffer</dt><dd>{sset.daily_new_leads} uncontacted leads</dd>'
                     f'<dt>Min ICP score</dt><dd>{sset.icp_min_score}/10</dd>'
                     f'<dt>Last sourcing</dt><dd>{E(_ist_date(e.db.kv_get("last_run_sourcing")))}</dd></dl></div>')
+        poll = e.db.kv_get("last_inbox_poll")
+        zoho_ok = e.s.mock_mode or bool(e.s.zoho_refresh_token and e.s.zoho_from_email)
+        mailcard = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("mail", 16)} Email sending (Zoho Mail)</h3>'
+                    f'<dl class="kv"><dt>Connection</dt><dd>{ui.chip("Connected", "green") if zoho_ok else ui.chip("Not set up (see README)", "red")}</dd>'
+                    f'<dt>Sends from</dt><dd>{E(e.s.zoho_from_email or "-")}</dd>'
+                    f'<dt>Sent today</dt><dd>{sent_today(e)} of {daily_cap(e)} allowed <span class="muted small">(warm-up: starts at {sset.send_start_limit}, '
+                    f'+{sset.send_ramp_per_day}/day, max {sset.daily_send_limit})</span></dd>'
+                    f'<dt>Sequence</dt><dd>3 emails, {sset.sequence_delays_days[0]} then {sset.sequence_delays_days[1]} business days apart; stops when they reply</dd>'
+                    f'<dt>Inbox checked</dt><dd>{E(ui.ago(datetime.fromisoformat(poll), e.now()) + " IST") if poll else "not yet"} '
+                    f'<span class="muted small">(every {sset.inbox_poll_seconds} seconds)</span></dd></dl></div>')
         gd = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("activity", 16)} Deliverability (last check)</h3>'
               f'<dl class="kv"><dt>Window</dt><dd>{E(" to ".join(_ist_date(x) for x in str(g.get("window") or "-").split("..")))}</dd><dt>Sent</dt><dd>{E(str(g.get("sent", 0)))}</dd>'
               f'<dt>Bounce rate</dt><dd>{(g.get("bounce_rate") or 0) * 100:.1f}% <span class="muted small">(max {sset.bounce_rate_max * 100:.1f}%)</span></dd>'
@@ -967,7 +987,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                  'on LinkedIn by hand, with the note Claude wrote for each. <b>Stats report</b>: every number in plain words '
                  '(developers can still get the <a href="/stats" target="_blank">raw JSON</a>).</p>')
         body = (f'<div class="grid-2"><div style="display:grid;gap:16px">{switches}{target}{learn}</div>'
-                f'<div style="display:grid;gap:16px">{schedule}{gd}{usage}</div></div>'
+                f'<div style="display:grid;gap:16px">{schedule}{mailcard}{gd}{usage}</div></div>'
                 + ui.section("Exports", tools))
         return page(e, title="System", active="system", body=body)
 
@@ -1030,11 +1050,6 @@ def _followup_cell(a, lead_tz: str | None, now: datetime) -> str:
     tone = "red" if a.run_at <= now else "blue"
     return (f'<a class="fu-cell" href="/approvals/{a.id}"><b>{E(ui.when(a.run_at, lead_tz))}</b>'
             f'{ui.chip(ui.countdown(a.run_at, now), tone)}</a>')
-
-
-def _person_cell(l: Lead) -> str:
-    return (f'<a class="cell-person" href="/leads/{l.id}">{ui.avatar(l.full_name, l.email)}'
-            f'<div><b>{E(l.full_name or l.email)}</b><span>{E(l.company.name if l.company else l.email)}</span></div></a>')
 
 
 def _reason_parts(reason: str) -> tuple[str, str]:
@@ -1188,7 +1203,7 @@ def _push_reject_forms(lead_id: int, tok: str, nxt: str = "/review") -> str:
             f'<form method=post action="/leads/{lead_id}/reject">{hidden}<button class="btn btn-danger" '
             f'data-confirm="Reject this lead? It will never be contacted.">{ui.icon("x", 16)} Reject</button></form>'
             f'<form method=post action="/leads/{lead_id}/push">{hidden}<button class="btn btn-primary" '
-            f'data-confirm="Push to the Instantly campaign? The 3-step sequence will start.">{ui.icon("send", 16)} Push to campaign</button></form>'
+            f'data-confirm="Start emailing this lead? The 3-email sequence will begin.">{ui.icon("send", 16)} Start emailing</button></form>'
             f'</div>')
 
 
@@ -1238,32 +1253,6 @@ def _lead_card(l: Lead, tok: str, now) -> str:
             f'{signal}{_email_tabs(l, c)}'
             f'<div class="lead-foot"><span class="small muted">Added {ui.ago(l.created_at, now)}</span>'
             f'{_push_reject_forms(l.id, tok)}</div></div>')
-
-
-def _approval_list(appr: list, now) -> str:
-    out = []
-    for a, l in appr:
-        if not l:
-            continue
-        hot = l.status == LeadStatus.HANDED_OFF
-        note = a.payload.get("note", "")
-        flags = a.payload.get("flags") or []
-        if hot:
-            badge = ui.intent_badge("HIGH_INTENT")
-        elif a.kind == "reengage":
-            badge = ui.chip("Follow-up", "indigo")
-        elif note.startswith("info request"):
-            badge = ui.intent_badge("INFO_REQUEST")
-        else:
-            badge = ui.chip(note[:40] or ui.action_title(a.kind), "blue")
-        warn = (f'<span class="chip t-amber" title="{E(" | ".join(flags))}">{ui.icon("alert", 12)} '
-                f'{len(flags)} thing{"s" if len(flags) != 1 else ""} to check</span>' if flags else "")
-        out.append(
-            f'<a class="row-item{" urgent" if hot else ""}" href="/approvals/{a.id}">{ui.avatar(l.full_name, l.email)}'
-            f'<div class="row-main"><div class="row-title">{E(l.full_name or l.email)} {badge}{warn}</div>'
-            f'<div class="row-sub">{E(l.email)}{" · " + E(l.company.name) if l.company and l.company.name else ""}</div></div>'
-            f'<div class="row-meta">{ui.ago(a.created_at, now)}<span class="btn btn-primary btn-sm">Review {ui.icon("arrow-right", 14)}</span></div></a>')
-    return "".join(out)
 
 
 def _todo(ic: str, tone: str, title: str, sub: str, href: str, btn: str) -> str:
@@ -1347,25 +1336,6 @@ _PIPE_ORDER = ["READY", "QUEUED", "REPLIED", "HANDED_OFF", "INFO_REPLY_PENDING",
                "REFERRAL", "DISCARDED_LOW_ICP", "REJECTED", "COPY_FAILED", "DO_NOT_CONTACT", "BOUNCED", "NEW"]
 _TONE_VAR = {"green": "--green", "blue": "--blue", "indigo": "--indigo", "violet": "--violet", "amber": "--amber",
              "red": "--red", "teal": "--teal", "slate": "--slate"}
-
-
-def _pipeline(counts: dict) -> str:
-    total = sum(counts.values())
-    if not total:
-        return f'<div class="card">{ui.empty("No leads yet", "Run sourcing to fill the pipeline.", "users")}</div>'
-    rows = []
-    for st in _PIPE_ORDER + [k for k in counts if k not in _PIPE_ORDER]:
-        n = counts.get(st, 0)
-        if not n:
-            continue
-        label, tone, tip = ui.STATUS.get(st, (st, "slate", ""))
-        pct = n / total * 100
-        rows.append(f'<a href="/leads?status={st}" class="row-item" title="{E(tip)}" style="padding:10px 18px">'
-                    f'<div style="width:140px;flex:none;font-size:13px;font-weight:500">{E(label)}</div>'
-                    f'<div style="flex:1;height:8px;border-radius:99px;background:var(--line-2);overflow:hidden">'
-                    f'<div style="width:{pct:.1f}%;height:100%;border-radius:99px;background:var({_TONE_VAR[tone]})"></div></div>'
-                    f'<div style="width:48px;text-align:right;font-weight:600;font-size:13px">{n}</div></a>')
-    return f'<div class="card list">{"".join(rows)}</div>'
 
 
 def _audit_detail(d: dict | None) -> str:

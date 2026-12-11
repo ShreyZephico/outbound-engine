@@ -27,7 +27,7 @@ class LeadStatus:
     COPY_FAILED = "COPY_FAILED"
     READY = "READY"                  # copy written, waiting for push (dry-run / review)
     REJECTED = "REJECTED"            # human rejected in review
-    QUEUED = "QUEUED"                # pushed into Instantly campaign
+    QUEUED = "QUEUED"                # in the email sequence (emails going out / waiting for a reply)
     REPLIED = "REPLIED"
     INFO_REPLY_PENDING = "INFO_REPLY_PENDING"
     INFO_REPLIED = "INFO_REPLIED"
@@ -72,9 +72,6 @@ class Lead(Base):
     copy: Mapped[dict] = mapped_column(JSON, default=dict)
     linkedin_note: Mapped[str | None] = mapped_column(Text)
     linkedin_task_done: Mapped[bool] = mapped_column(Boolean, default=False)
-    campaign_id: Mapped[str | None] = mapped_column(String(64))
-    instantly_lead_id: Mapped[str | None] = mapped_column(String(64))
-    sender_account: Mapped[str | None] = mapped_column(String(320))
     auto_reply_locked: Mapped[bool] = mapped_column(Boolean, default=False)
     positive_reply: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -88,10 +85,10 @@ class Lead(Base):
 
 
 class InboundEvent(Base):
-    """Every webhook is persisted before processing -> no lost replies, idempotent retries."""
+    """Every inbox event (reply, bounce, unsubscribe) is persisted before processing -> no lost replies, idempotent."""
     __tablename__ = "inbound_events"
     id: Mapped[int] = mapped_column(primary_key=True)
-    source: Mapped[str] = mapped_column(String(32), default="instantly")
+    source: Mapped[str] = mapped_column(String(32), default="zoho")
     event_type: Mapped[str] = mapped_column(String(64))
     dedupe_key: Mapped[str] = mapped_column(String(255), unique=True)
     payload: Mapped[dict] = mapped_column(JSON)
@@ -100,6 +97,20 @@ class InboundEvent(Base):
     error: Mapped[str | None] = mapped_column(Text)
     received_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class Message(Base):
+    """Every email we sent or received, so the engine owns the thread (Zoho has no campaign/thread store)."""
+    __tablename__ = "messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    lead_id: Mapped[int] = mapped_column(ForeignKey("leads.id"), index=True)
+    direction: Mapped[str] = mapped_column(String(8))  # out | in
+    step: Mapped[int | None] = mapped_column(Integer)  # 1-3 for the cold sequence, null for replies
+    subject: Mapped[str | None] = mapped_column(String(500))
+    text: Mapped[str] = mapped_column(Text)
+    provider_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
+    at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
 
 
 class Reply(Base):

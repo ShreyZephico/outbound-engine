@@ -3,24 +3,38 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from ..db import Lead, Reply
+from ..db import AuditLog, Lead, Message, Reply
 from ..engine import Engine
 
 log = logging.getLogger("outbound.guardrails")
 
 
+def window_stats(eng: Engine, start, end) -> dict[str, int]:
+    """Sends, bounces, unsubscribes and replies in the window, counted from our own records."""
+    lo, hi = datetime.combine(start, time.min), datetime.combine(end + timedelta(days=1), time.min)
+    with eng.db.session() as s:
+        sent = s.scalar(select(func.count()).select_from(Message).where(
+            Message.direction == "out", Message.step.is_not(None), Message.dry_run.is_(False),
+            Message.at >= lo, Message.at < hi)) or 0
+        events = dict(s.execute(select(AuditLog.event, func.count()).where(
+            AuditLog.event.in_(["bounced", "unsubscribed"]), AuditLog.at >= lo, AuditLog.at < hi)
+            .group_by(AuditLog.event)).all())
+        replies = s.scalar(select(func.count()).select_from(Reply).where(
+            Reply.created_at >= lo, Reply.created_at < hi, Reply.intent.is_not(None),
+            Reply.intent != "OUT_OF_OFFICE")) or 0
+    return {"sent": sent, "bounced": events.get("bounced", 0), "unsubscribed": events.get("unsubscribed", 0),
+            "replies": replies}
+
+
 def run_guardrails(eng: Engine) -> dict[str, Any]:
-    out: dict[str, Any] = {"checked": False}
-    if not eng.campaign_id:
-        return {**out, "reason": "no campaign configured"}
     end = eng.now().date()
     start = end - timedelta(days=eng.s.guardrail_window_days)
-    a = eng.instantly.campaign_analytics(eng.campaign_id, start.isoformat(), end.isoformat())
+    a = window_stats(eng, start, end)
     sent = a["sent"]
     bounce = a["bounced"] / sent if sent else 0.0
     unsub = a["unsubscribed"] / sent if sent else 0.0
@@ -38,18 +52,10 @@ def run_guardrails(eng: Engine) -> dict[str, Any]:
 
     if out["tripped"]:
         reason = "; ".join(out["tripped"])
-        paused = False
-        if not eng.s.dry_run:
-            try:
-                eng.instantly.pause_campaign(eng.campaign_id)
-                paused = True
-            except Exception as e:
-                eng.notify.send(f"FAILED to pause campaign {eng.campaign_id}: {e} — pause it manually NOW.", urgent=True)
         eng.db.kv_set("circuit_open", {"reason": reason, "at": eng.now().isoformat(), "metrics": out})
         eng.notify.send(
-            f"CIRCUIT BREAKER: {reason} over {out['window']} ({sent} sends). Campaign "
-            f"{'PAUSED' if paused else 'NOT paused (dry run)'} and sourcing halted. Check bounces / list quality / "
-            "inbox health, then run `outbound circuit reset --resume`.", urgent=True)
+            f"CIRCUIT BREAKER: {reason} over {out['window']} ({sent} sends). All sending and sourcing is "
+            "stopped. Check bounces / list quality / inbox health, then run `outbound circuit reset`.", urgent=True)
     elif sent >= 300 and reply < 0.005:
         eng.notify.send(f"Warning: reply rate {reply:.2%} over {sent} sends. Likely inboxing or copy problem — "
                         "check placement tests and Google Postmaster before scaling.")

@@ -15,7 +15,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def eng(tmp_path):
     s = load_settings(database_url=f"sqlite:///{tmp_path}/t.db", mock_mode=True, dry_run=False,
                       auto_reply_enabled=True, slack_webhook_url="", daily_new_leads=10,
-                      webhook_secret="s3cret", admin_password="pw", suppression_file=tmp_path / "none.txt",
+                      admin_password="pw", suppression_file=tmp_path / "none.txt",
                       icp_file=FIXTURES / "icp.yaml", kb_dir=FIXTURES / "knowledge_base")
     e = build_engine(s, mock=True, fake_brain=True)
     clock = [datetime(2026, 12, 2, 15, 0)]  # Wednesday, 10:00 in New York

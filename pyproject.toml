@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "outbound-engine"
 version = "2.0.0"
-description = "Autonomous outbound engine: Apollo -> Claude -> Instantly, with LinkedIn signals, reply handling and deliverability guardrails."
+description = "Autonomous outbound engine: Apollo -> Claude -> Zoho Mail, with LinkedIn signals. reply handling and deliverability guardrails."
 requires-python = ">=3.11"
 dependencies = [
   "anthropic>=0.75",

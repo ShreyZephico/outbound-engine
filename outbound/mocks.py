@@ -1,10 +1,8 @@
-"""In-memory stand-ins for Apollo, Instantly and LinkedIn with the same method signatures as the real
+"""In-memory stand-ins for Apollo, Zoho Mail and LinkedIn with the same method signatures as the real
 clients. Power `outbound demo`, MOCK_MODE=true and the test-suite. All companies are fictional."""
 from __future__ import annotations
 
 import itertools
-import uuid
-from datetime import datetime, timezone
 from typing import Any
 
 _COMPANIES = [
@@ -109,84 +107,43 @@ class FakeSignals:
                                   "date": "2026-11-20", "is_repost": False}]}
 
 
-class FakeInstantly:
+class FakeMail:
+    """Same methods as ZohoMailClient, but everything stays in memory."""
+    from_email = "alex@try-acme.example"
+
     def __init__(self):
-        self.leads: dict[str, dict] = {}
-        self.emails: dict[str, list[dict]] = {}
-        self.sent_replies: list[dict] = []
-        self.blocked: set[str] = set()
-        self.interest: dict[str, int | None] = {}
-        self.campaign_status = "active"
-        self.analytics_override: dict[str, int] | None = None
+        self.sent: list[dict] = []        # every email "sent" (cold sequence and replies)
+        self.inbox: list[dict] = []       # what the poller will see
         self._ids = itertools.count(1)
+        self._ms = itertools.count(1_000)  # strictly increasing received time
 
-    @staticmethod
-    def _now() -> str:
-        return datetime.now(timezone.utc).isoformat()
+    def _id(self) -> str:
+        return f"m{next(self._ids)}"
 
-    def add_lead(self, campaign_id: str, *, email: str, first_name, last_name, company_name, website,
-                 personalization, custom_variables) -> dict:
-        if email in self.leads:
-            return {"id": self.leads[email]["id"], "skipped": True}
-        lid = str(uuid.uuid4())
-        self.leads[email] = {"id": lid, "campaign": campaign_id, "email": email, "first_name": first_name,
-                             "custom_variables": custom_variables}
-        self.emails[email] = [{"id": str(uuid.uuid4()), "at": self._now(), "from": "alex@try-acme.example",
-                               "subject": custom_variables.get("subject_line"), "direction": "outbound",
-                               "text": custom_variables.get("email_step_1_text") or custom_variables.get("email_step_1"),
-                               "eaccount": "alex@try-acme.example"}]
-        return {"id": lid}
+    def send(self, *, to: str, subject: str, text: str, html: bool = True, cc: str | None = None) -> dict:
+        mid = self._id()
+        self.sent.append({"id": mid, "to": to, "subject": subject, "text": text, "reply_to": None})
+        return {"message_id": mid}
 
-    def simulate_inbound(self, email: str, text: str, subject: str | None = None) -> dict:
-        """Create a prospect reply + return the webhook payload Instantly would POST."""
-        eid = str(uuid.uuid4())
-        thread = self.emails.setdefault(email, [])
-        subj = subject or ("Re: " + (thread[0]["subject"] if thread else "hello"))
-        thread.append({"id": eid, "at": self._now(), "from": email, "subject": subj, "direction": "inbound",
-                       "text": text, "eaccount": "alex@try-acme.example"})
-        return {"event_type": "reply_received", "lead_email": email, "email_account": "alex@try-acme.example",
-                "campaign_id": (self.leads.get(email) or {}).get("campaign"), "email_id": eid,
-                "reply_subject": subj, "reply_text": text, "timestamp": self._now()}
+    def reply(self, *, reply_to: str | None, to: str, subject: str, text: str, html: bool = True) -> dict:
+        mid = self._id()
+        self.sent.append({"id": mid, "to": to, "subject": subject, "text": text, "reply_to": reply_to})
+        return {"message_id": mid}
 
-    def update_interest(self, lead_email, interest_value, campaign_id) -> None:
-        self.interest[lead_email] = interest_value
+    def simulate_inbound(self, email: str, text: str, subject: str | None = None, sender: str | None = None) -> dict:
+        """Drop a prospect reply (or a bounce notice, with sender='mailer-daemon@...') into the fake inbox."""
+        mid = self._id()
+        row = {"id": mid, "folder_id": "inbox", "from": (sender or email).lower(), "subject": subject or "Re: hello",
+               "received_ms": next(self._ms), "summary": text[:80], "thread_id": "", "_text": text}
+        self.inbox.append(row)
+        return row
 
-    def block(self, value: str) -> dict:
-        self.blocked.add(value.lower())
-        return {"bl_value": value}
+    def list_inbox(self, limit: int = 50, start: int = 1) -> list[dict]:
+        return [{k: v for k, v in m.items() if k != "_text"} for m in reversed(self.inbox)][:limit]
 
-    def get_campaign(self, campaign_id: str) -> dict:
-        return {"id": campaign_id, "name": "Demo campaign", "status": 1 if self.campaign_status == "active" else 2,
-                "stop_on_reply": True, "stop_on_auto_reply": True, "link_tracking": False, "open_tracking": False,
-                "daily_limit": 90}
+    def get_text(self, folder_id: str, message_id: str) -> str:
+        from .textutil import strip_quoted
+        return strip_quoted(self.get_raw(folder_id, message_id))
 
-    def pause_campaign(self, campaign_id: str) -> dict:
-        self.campaign_status = "paused"
-        return {"status": "paused"}
-
-    def activate_campaign(self, campaign_id: str) -> dict:
-        self.campaign_status = "active"
-        return {"status": "active"}
-
-    def campaign_analytics(self, campaign_id: str, start_date=None, end_date=None) -> dict:
-        if self.analytics_override:
-            return {**{"leads": len(self.leads), "contacted": len(self.leads), "completed": 0, "raw": {}},
-                    **self.analytics_override}
-        n = len(self.leads)
-        replies = sum(1 for t in self.emails.values() if any(m["direction"] == "inbound" for m in t))
-        return {"leads": n, "contacted": n, "sent": n, "bounced": 0, "unsubscribed": 0, "replies": replies,
-                "completed": 0, "raw": {}}
-
-    def list_emails(self, lead_email: str, campaign_id: str | None = None, limit: int = 25) -> list[dict]:
-        return list(self.emails.get(lead_email, []))[-limit:]
-
-    def reply(self, *, reply_to_uuid: str, eaccount: str, subject: str, text: str, body_format: str = "html") -> dict:
-        target = next((e for t, msgs in self.emails.items() for m in msgs if m["id"] == reply_to_uuid
-                       for e in [t]), None)
-        if target is None:
-            raise RuntimeError(f"reply_to_uuid {reply_to_uuid} not found")
-        rec = {"id": str(uuid.uuid4()), "at": self._now(), "from": eaccount, "subject": subject,
-               "direction": "outbound", "text": text, "eaccount": eaccount, "to": target}
-        self.emails[target].append(rec)
-        self.sent_replies.append(rec)
-        return {"id": rec["id"]}
+    def get_raw(self, folder_id: str, message_id: str) -> str:
+        return next((m["_text"] for m in self.inbox if m["id"] == message_id), "")

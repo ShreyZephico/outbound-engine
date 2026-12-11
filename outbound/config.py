@@ -70,18 +70,14 @@ class Settings:
     apollo_api_key: str = ""
     apollo_people_search_path: str = "/mixed_people/api_search"
     apollo_enrich_orgs: bool = False
-    # instantly
-    instantly_api_key: str = ""
-    instantly_campaign_id: str = ""
-    instantly_body_format: str = "html"
-    instantly_blocklist_path: str = "/block-lists-entries"
-    # zoho mail (alternative to instantly)
+    # zoho mail: sends the sequence and receives replies
     zoho_dc: str = "in"
     zoho_client_id: str = ""
     zoho_client_secret: str = ""
     zoho_refresh_token: str = ""
     zoho_from_email: str = ""
     zoho_test_to: str = ""
+    sender_name: str = ""
     # linkedin
     linkedin_provider: str = "none"
     apify_token: str = ""
@@ -93,7 +89,6 @@ class Settings:
     slack_webhook_url: str = ""
     public_base_url: str = "http://localhost:8000"
     database_url: str = "sqlite:///data/outbound.db"
-    webhook_secret: str = ""
     admin_user: str = "admin"
     admin_password: str = ""
     # volume & pacing
@@ -110,6 +105,12 @@ class Settings:
     default_timezone: str = "America/New_York"
     business_hours: tuple[int, int] = (9, 17)
     reply_delay_minutes: tuple[int, int] = (15, 60)
+    # sending: Zoho has no campaigns, so the engine runs the 3-step sequence and its own daily cap
+    sequence_delays_days: tuple[int, int] = (3, 4)   # business days before email 2, then before email 3
+    daily_send_limit: int = 30      # hard ceiling of new + follow-up emails per day from the mailbox
+    send_start_limit: int = 5       # emails allowed on the first sending day (warm-up)
+    send_ramp_per_day: int = 2      # extra emails allowed per day after that, up to daily_send_limit
+    inbox_poll_seconds: int = 120   # how often the Zoho inbox is checked for replies and bounces
     # guardrails
     bounce_rate_max: float = 0.03
     unsub_rate_max: float = 0.015
@@ -158,16 +159,13 @@ def load_settings(env_file: str | Path | None = None, **overrides: Any) -> Setti
         apollo_api_key=_str("APOLLO_API_KEY"),
         apollo_people_search_path=_str("APOLLO_PEOPLE_SEARCH_PATH", "/mixed_people/api_search"),
         apollo_enrich_orgs=_bool("APOLLO_ENRICH_ORGS", False),
-        instantly_api_key=_str("INSTANTLY_API_KEY"),
-        instantly_campaign_id=_str("INSTANTLY_CAMPAIGN_ID"),
-        instantly_body_format=_str("INSTANTLY_BODY_FORMAT", "html"),
-        instantly_blocklist_path=_str("INSTANTLY_BLOCKLIST_PATH", "/block-lists-entries"),
         zoho_dc=_str("ZOHO_DC", "in"),
         zoho_client_id=_str("ZOHO_CLIENT_ID"),
         zoho_client_secret=_str("ZOHO_CLIENT_SECRET"),
         zoho_refresh_token=_str("ZOHO_REFRESH_TOKEN"),
         zoho_from_email=_str("ZOHO_FROM_EMAIL"),
         zoho_test_to=_str("ZOHO_TEST_TO"),
+        sender_name=_str("SENDER_NAME"),
         linkedin_provider=_str("LINKEDIN_PROVIDER", "none").lower(),
         apify_token=_str("APIFY_TOKEN"),
         apify_profile_actor=_str("APIFY_PROFILE_ACTOR"),
@@ -177,7 +175,6 @@ def load_settings(env_file: str | Path | None = None, **overrides: Any) -> Setti
         slack_webhook_url=_str("SLACK_WEBHOOK_URL"),
         public_base_url=_str("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/"),
         database_url=_str("DATABASE_URL", "sqlite:///data/outbound.db"),
-        webhook_secret=_str("WEBHOOK_SECRET"),
         admin_user=_str("ADMIN_USER", "admin"),
         admin_password=_str("ADMIN_PASSWORD"),
         daily_new_leads=_int("DAILY_NEW_LEADS", 100),
@@ -191,6 +188,11 @@ def load_settings(env_file: str | Path | None = None, **overrides: Any) -> Setti
         default_timezone=_str("DEFAULT_TIMEZONE", "America/New_York"),
         business_hours=_range("BUSINESS_HOURS", "9-17"),
         reply_delay_minutes=_range("REPLY_DELAY_MINUTES", "15-60"),
+        sequence_delays_days=_range("SEQUENCE_DELAYS_DAYS", "3-4"),
+        daily_send_limit=_int("DAILY_SEND_LIMIT", 30),
+        send_start_limit=_int("SEND_START_LIMIT", 5),
+        send_ramp_per_day=_int("SEND_RAMP_PER_DAY", 2),
+        inbox_poll_seconds=_int("INBOX_POLL_SECONDS", 120),
         bounce_rate_max=_float("BOUNCE_RATE_MAX", 0.03),
         unsub_rate_max=_float("UNSUB_RATE_MAX", 0.015),
         circuit_min_sends=_int("CIRCUIT_MIN_SENDS", 50),
