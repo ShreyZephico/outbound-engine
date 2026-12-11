@@ -1,0 +1,118 @@
+# ---------------------------------------------------------------------------
+# Zephico Technologies: campaign 1 = Databricks data engineering.
+# Everything Claude knows about who we are and who we sell to.
+# The old Acme example is kept in config/_acme_example/ for reference.
+#
+# STILL TO FILL IN (search this file for "TODO"):
+#   - proof_points: 2-3 named client stories from zephico.com/projects
+#   - calendar_link: booking link (not created yet)
+#   - sender: the signature (name + title) lives in Instantly, not here
+# ---------------------------------------------------------------------------
+
+offer:
+  company_name: Zephico Technologies
+  website: zephico.com
+  based_in: Ahmedabad, India
+  sender_role: co-founder
+  one_liner: >
+    Databricks Consulting Partner that gives North American and European companies certified senior
+    data engineers, either embedded in their team on contract or delivering the whole project.
+  campaign_focus: Databricks data platforms (lakehouse builds, migrations, pipelines, Spark and Azure Data Factory work)
+  engagement_models:
+    - embedded senior engineers who join the client's team on contract
+    - full project delivery (Zephico owns the outcome)
+  value_props:
+    - certified senior engineers can start within days, with no recruiting fees; hiring locally takes months and costs six figures
+    - at least 4 hours of overlap with the client's working day, plus weekly demos and transparent timesheets
+    - GDPR-compliant delivery and certified expertise by default (Databricks, AWS, Microsoft Fabric and Retool certifications)
+  credentials:
+    - Databricks Consulting Partner
+    - Databricks, AWS, Microsoft Fabric and Retool certified engineers
+  proof_points:
+    - 50+ projects delivered for 25+ clients
+    - most revenue comes from repeat clients
+    - AWS cost audits typically save clients 20-40%
+    # TODO: add 2-3 named stories, e.g. "migrated <client type> to Databricks and cut <metric> by <x>%".
+    # Named stories pull far more replies than totals. Only add what is true and on zephico.com/projects.
+  other_services_not_in_this_campaign:
+    - custom software, Retool internal tools, Saleor e-commerce, AWS cloud and DevOps
+  pricing_policy: never quote rates, day rates or prices in email; pricing is discussed only on a call
+  cta: open to a 20-minute call to see if it's a fit?
+  calendar_link: ""   # TODO: add booking link (Calendly / cal.com / Zoho Bookings)
+
+icp:
+  description: >
+    Companies with 50-1,000 employees in the US (first priority), UK, Ireland, the Netherlands and the
+    Nordics that already run Databricks, Apache Spark or Azure Data Factory and have a data platform
+    or data engineering function. The buyer owns the data platform: Head/VP of Data, Director or Head
+    of Data Engineering, Head of Data Platform, Chief Data Officer, or the CTO / VP of Engineering.
+  good_signals:
+    - uses Databricks, Apache Spark or Azure Data Factory
+    - hiring data engineers, Databricks or Spark engineers (shows a capacity gap)
+    - migrating to a lakehouse, to Databricks, or off legacy Hadoop / on-prem warehouses
+    - recently raised funding or is growing its data team
+    - posts or talks about data platform, lakehouse, Unity Catalog, pipelines or data quality
+  disqualifiers:
+    - Databricks itself, or a Databricks consulting partner / IT services / outsourcing / staffing firm (competitor)
+    - government, public sector, military or other public bodies
+    - fewer than 50 or more than 1,000 employees
+    - headquartered in Germany or Austria (excluded pending legal review)
+    - no sign of a data team or data platform at all
+    - the contact works in HR, talent acquisition or recruiting
+
+apollo:
+  # Passed straight to POST /mixed_companies/search (Apollo field names).
+  # Verify on the first live run that results are actually narrowed (see README "Things to verify").
+  organization_filters:
+    organization_num_employees_ranges: ["51,100", "101,200", "201,500", "501,1000"]
+    organization_locations: ["United States"]
+    # Phase 2 (after the US is working), use instead:
+    # organization_locations: ["United States", "United Kingdom", "Ireland", "Netherlands", "Sweden", "Norway", "Denmark", "Finland"]
+    currently_using_any_of_technology_uids: ["databricks"]
+  # Passed to POST /mixed_people/api_search together with the company domain.
+  person_filters:
+    person_titles:
+      - Head of Data
+      - VP of Data
+      - VP Data
+      - Director of Data Engineering
+      - Head of Data Engineering
+      - Head of Data Platform
+      - Chief Data Officer
+      - CTO
+      - Chief Technology Officer
+      - VP of Engineering
+      - VP Engineering
+    person_seniorities: ["c_suite", "vp", "head", "director"]
+  exclude_countries: ["Germany", "Austria"]
+  exclude_industries:
+    - government administration
+    - government relations
+    - public policy
+    - military
+    - law enforcement
+    - international affairs
+    - staffing & recruiting
+    - outsourcing/offshoring
+
+copy_rules:
+  max_words_step_1: 90
+  tone: plain, specific, peer-to-peer engineer-to-engineer; confident but never pushy; zero hype
+  allow_links_step_1: false
+  banned_phrases:
+    - "leverage"
+    - "cutting-edge"
+    - "best-in-class"
+    - "offshore"
+    - "cheap"
+    - "low cost"
+    - "affordable rates"
+    - "dedicated team"
+    - "resources"
+    - "world-class"
+  extra_rules:
+    - Lead with Databricks expertise and the Databricks Consulting Partner status, not with "engineers from India".
+    - Never quote rates, prices or discounts; never compare on cost. Pricing is only discussed on a call.
+    - Refer to people as engineers, never as "resources".
+    - Mention the time-zone overlap only as "at least 4 hours of overlap with your working day".
+    - Never claim a certification, partnership or result that is not listed in the offer.

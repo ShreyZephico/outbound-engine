@@ -1,0 +1,5 @@
+# Never contact these. One email or domain per line. Loaded into the DB on every start.
+# Put your customers, open opportunities, partners, competitors and your own domains here.
+acme-pipeline.example
+# bigcustomer.com
+# someone@partner.com

@@ -1,0 +1,19 @@
+# Never contact these. One email or domain per line. Loaded into the DB on every start.
+# Matching is exact on the email or the domain (e.g. "acme.com" blocks everyone @acme.com).
+
+# --- Zephico's own domains (add every look-alike sending domain when you buy it) ---
+zephico.com
+# tryzephico.com
+# getzephico.com
+
+# --- Databricks itself ---
+databricks.com
+
+# --- TODO: current and past clients (incl. repeat clients) ---
+# client1.com
+
+# --- TODO: open deals ---
+# prospect-in-pipeline.com
+
+# --- TODO: partners ---
+# partner.com

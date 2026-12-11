@@ -1,0 +1,60 @@
+# ---------------------------------------------------------------------------
+# Everything Claude knows about you and who you sell to. Edit this first.
+# The values below are a worked EXAMPLE for a fictional company ("Acme Pipeline").
+# ---------------------------------------------------------------------------
+
+offer:
+  company_name: Acme Pipeline
+  sender_role: founder
+  one_liner: We turn your CRM and product data into a ranked daily list of accounts that are ready to buy
+  value_props:
+    - reps stop guessing who to call; the list updates every morning
+    - plugs into HubSpot or Salesforce in an afternoon, no data team needed
+    - flags accounts showing buying signals (hiring, funding, tool changes) before competitors do
+  proof_points:
+    - a 40-person SaaS team doubled meetings booked per rep in one quarter
+    - median setup time is 2 days
+  cta: worth a 15-minute look next week?
+  calendar_link: https://cal.com/acme-pipeline/15min
+
+icp:
+  description: >
+    B2B software companies with 20-250 employees and an outbound or inside-sales motion, usually
+    Seed to Series B, selling to other businesses. Buyer is the person who owns pipeline: VP/Head of
+    Growth or Sales, RevOps lead, or the founder at smaller companies.
+  good_signals:
+    - recently raised a round
+    - hiring SDRs/AEs or RevOps
+    - posting about pipeline, outbound, or sales process
+    - uses HubSpot or Salesforce
+  disqualifiers:
+    - agencies, consultancies, or freelancers
+    - B2C / consumer-only products
+    - fewer than 10 employees
+    - competitors (sales intelligence vendors)
+
+apollo:
+  # Passed straight to POST /mixed_companies/search (Apollo field names).
+  organization_filters:
+    organization_num_employees_ranges: ["21,50", "51,100", "101,200", "201,250"]
+    organization_locations: ["United States", "United Kingdom", "Canada"]
+    q_organization_keyword_tags: ["saas", "b2b software"]
+    # latest_funding_date_range: {min: "2025-06-01"}
+    # currently_using_any_of_technology_uids: ["hubspot", "salesforce"]
+  # Passed to POST /mixed_people/api_search together with the company domain.
+  person_filters:
+    person_titles: ["VP Growth", "Head of Growth", "VP Sales", "Head of Sales", "Head of Revenue Operations", "Founder", "Co-Founder", "CEO"]
+    person_seniorities: ["founder", "c_suite", "vp", "head", "director"]
+  exclude_countries: []        # e.g. ["Germany"] if you're not set up for that jurisdiction
+  exclude_industries: ["marketing & advertising", "management consulting"]
+
+copy_rules:
+  max_words_step_1: 90
+  tone: plain, specific, peer-to-peer; confident but never pushy; zero hype
+  allow_links_step_1: false
+  banned_phrases:
+    - "leverage"
+    - "cutting-edge"
+    - "best-in-class"
+  extra_rules:
+    - Never mention AI unless the prospect's own context does.

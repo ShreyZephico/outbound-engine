@@ -1,0 +1,170 @@
+import re
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from outbound.app import create_app
+from outbound.db import Lead, LeadStatus, ScheduledAction
+from outbound.loops.sourcing import run_sourcing
+
+AUTH = ("admin", "pw")
+
+
+def client(eng):
+    return TestClient(create_app(eng, start_scheduler=False))
+
+
+def test_health_and_webhook_auth(eng):
+    with client(eng) as c:
+        assert c.get("/health").json()["ok"]
+        assert c.post("/webhooks/instantly", json={"event_type": "x"}).status_code == 401
+        r = c.post("/webhooks/instantly?secret=s3cret", json={"event_type": "unknown_evt", "id": "1"})
+        assert r.json() == {"accepted": 1, "duplicates": 0}
+        r = c.post("/webhooks/instantly", headers={"X-Webhook-Secret": "s3cret"}, json={"event_type": "unknown_evt", "id": "1"})
+        assert r.json() == {"accepted": 0, "duplicates": 1}
+
+
+def test_webhook_processes_reply_in_background(eng):
+    run_sourcing(eng)
+    with eng.db.session() as s:
+        email = s.scalars(select(Lead.email).where(Lead.status == LeadStatus.QUEUED)).first()
+    payload = eng.instantly.simulate_inbound(email, "Please remove me")
+    with client(eng) as c:
+        assert c.post("/webhooks/instantly?secret=s3cret", json=payload).json()["accepted"] == 1
+    with eng.db.session() as s:
+        assert s.scalar(select(Lead).where(Lead.email == email)).status == LeadStatus.DO_NOT_CONTACT
+
+
+def test_dashboard_requires_auth_and_approval_with_csrf(eng):
+    eng.s.auto_reply_enabled = False
+    run_sourcing(eng)
+    with eng.db.session() as s:
+        email = s.scalars(select(Lead.email).where(Lead.status == LeadStatus.QUEUED)).first()
+    with client(eng) as c:
+        assert c.get("/review").status_code == 401
+        c.post("/webhooks/instantly?secret=s3cret", json=eng.instantly.simulate_inbound(email, "Does it integrate with HubSpot?"))
+        page = c.get("/review", auth=AUTH)
+        assert page.status_code == 200 and "Your to-do" in page.text and "/approvals/" in page.text
+        with eng.db.session() as s:
+            aid = s.scalar(select(ScheduledAction.id))
+        ap = c.get(f"/approvals/{aid}", auth=AUTH)
+        token = re.search(r"name=csrf value='([0-9a-f]+)'", ap.text).group(1)
+        assert c.post(f"/approvals/{aid}", auth=AUTH, data={"action": "approve", "body": "x", "csrf": "bad"}).status_code == 403
+        r = c.post(f"/approvals/{aid}", auth=AUTH, data={"action": "approve", "body": "Hi,\n\nYes.", "csrf": token},
+                   follow_redirects=False)
+        assert r.status_code == 303
+    with eng.db.session() as s:
+        a = s.get(ScheduledAction, aid)
+        assert a.status == "pending" and a.payload["body"] == "Hi,\n\nYes." and a.payload["human_approved"]
+
+
+def test_stats_and_linkedin_csv(eng):
+    run_sourcing(eng)
+    with client(eng) as c:
+        st = c.get("/stats", auth=AUTH).json()
+        assert st["leads_by_status"]["QUEUED"] >= 1
+        csv_text = c.get("/linkedin-tasks.csv", auth=AUTH).text
+        assert csv_text.startswith("name,title,company,linkedin_url,connection_note") and csv_text.count("\n") >= 2
+
+
+def test_leads_sorting_and_followups_page(eng):
+    eng.s.auto_reply_enabled = False
+    run_sourcing(eng)
+    with eng.db.session() as s:
+        ql = s.scalars(select(Lead).where(Lead.status == LeadStatus.QUEUED)).first()
+        email, name = ql.email, ql.full_name
+    with client(eng) as c:
+        c.post("/webhooks/instantly?secret=s3cret",
+               json=eng.instantly.simulate_inbound(email, "Not right now, please check back 2027-03-01."))
+        # every sort key works in both directions, and fit sorts high -> low
+        for key in ("name", "company", "status", "fit", "angle", "followup", "updated", "added"):
+            for d in ("asc", "desc"):
+                assert c.get(f"/leads?sort={key}&dir={d}", auth=AUTH).status_code == 200
+        txt = c.get("/leads?sort=fit&dir=desc", auth=AUTH).text
+        scores = [int(x) for x in re.findall(r'class="score s-\w+"[^>]*>(\d+)<small>', txt)]
+        assert scores == sorted(scores, reverse=True)
+        # lead with a follow-up comes first when sorted by soonest follow-up
+        txt = c.get("/leads?sort=followup&dir=asc", auth=AUTH).text
+        assert txt.index(email) < txt.index("<tbody>") + 2000
+        fu = c.get("/followups", auth=AUTH)
+        assert fu.status_code == 200 and "Upcoming" in fu.text and name in fu.text
+        assert c.get("/followups?dir=desc", auth=AUTH).status_code == 200
+
+
+def test_replies_page_shows_next_step(eng):
+    eng.s.auto_reply_enabled = False
+    run_sourcing(eng)
+    with eng.db.session() as s:
+        emails = s.scalars(select(Lead.email).where(Lead.status == LeadStatus.QUEUED)).all()[:3]
+    with client(eng) as c:
+        for em, text in zip(emails, ["Not right now, please check back 2027-03-01.",
+                                     "Does it integrate with HubSpot?", "Please unsubscribe me."]):
+            c.post("/webhooks/instantly?secret=s3cret", json=eng.instantly.simulate_inbound(em, text))
+        txt = c.get("/replies", auth=AUTH).text
+        assert "Next step" in txt and "Follow-up on" in txt and "Draft waiting for your approval" in txt
+        assert "Blocked for good" in txt
+        for st in ("you", "scheduled", "done", "closed"):
+            assert c.get(f"/replies?step={st}", auth=AUTH).status_code == 200
+
+
+def test_stats_report_page(eng):
+    run_sourcing(eng)
+    with client(eng) as c:
+        r = c.get("/report", auth=AUTH)
+        assert r.status_code == 200
+        assert "Leads by status" in r.text and "Sending health" in r.text and "Claude usage" in r.text
+        assert c.get("/stats", auth=AUTH).status_code == 200  # JSON stays for developers
+
+
+def test_viewer_login_can_look_but_not_change(eng):
+    from outbound.app import viewer_password
+    eng.s.auto_reply_enabled = False
+    run_sourcing(eng)
+    with client(eng) as c:
+        lead = eng.db.session().__enter__().scalars(select(Lead)).first()
+        vp = viewer_password(eng)
+        view = ("viewer", vp)
+        page = c.get("/review", auth=view)
+        assert page.status_code == 200 and "View-only preview" in page.text and 'class="viewer"' in page.text
+        assert "View-only preview" not in c.get("/review", auth=AUTH).text
+        assert c.get("/review", auth=("viewer", "wrong")).status_code == 401
+        token = re.search(r'name="csrf" value="([^"]+)"', c.get("/review", auth=AUTH).text)
+        r = c.post(f"/leads/{lead.id}/push", auth=view, data={"csrf": token.group(1) if token else ""})
+        assert r.status_code == 403
+
+
+def test_login_page_and_session(eng):
+    with client(eng) as c:
+        r = c.get("/review", headers={"accept": "text/html"}, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"].startswith("/login")
+        assert "Sign in" in c.get("/login").text
+        bad = c.post("/login", data={"username": "admin", "password": "nope"}, follow_redirects=False)
+        assert bad.status_code == 303 and "error=1" in bad.headers["location"]
+        ok = c.post("/login", data={"username": "admin", "password": "pw", "next": "/leads"}, follow_redirects=False)
+        assert ok.status_code == 303 and ok.headers["location"] == "/leads" and "ob_session" in ok.headers["set-cookie"]
+        page = c.get("/review")
+        assert page.status_code == 200 and "Log out" in page.text and "View-only preview" not in page.text
+        c.get("/logout")
+        assert c.get("/review").status_code == 401
+
+
+def test_viewer_session_is_read_only(eng):
+    from outbound.app import viewer_password
+    with client(eng) as c:
+        c.post("/login", data={"username": "viewer", "password": viewer_password(eng)})
+        page = c.get("/review")
+        assert page.status_code == 200 and "View-only preview" in page.text
+        assert c.post("/leads/1/push", data={"csrf": "x"}).status_code == 403
+
+
+def test_nothing_private_is_public(eng):
+    with client(eng) as c:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert c.get(path).status_code == 404
+        assert c.get("/health").json() == {"ok": True}
+        for path in ("/review", "/leads", "/leads/1", "/followups", "/approvals", "/approvals/1", "/replies",
+                     "/system", "/report", "/stats", "/linkedin-tasks.csv"):
+            r = c.get(path, headers={"accept": "text/html"}, follow_redirects=False)
+            assert r.status_code == 303 and r.headers["location"].startswith("/login"), path
+            assert c.get(path).status_code == 401, path
+        assert "no-store" in c.get("/login").headers["cache-control"]

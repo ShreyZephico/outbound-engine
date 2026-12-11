@@ -1,0 +1,19 @@
+services:
+  engine:
+    build: .
+    env_file: .env
+    ports: ["8000:8000"]
+    volumes:
+      - ./data:/app/data        # SQLite DB lives here (skip if using Postgres)
+      - ./config:/app/config    # edit ICP / knowledge base without rebuilding
+    restart: unless-stopped
+
+  # Optional: Postgres instead of SQLite. Then set in .env:
+  # DATABASE_URL=postgresql+psycopg://outbound:outbound@db:5432/outbound
+  # db:
+  #   image: postgres:16
+  #   environment: {POSTGRES_USER: outbound, POSTGRES_PASSWORD: outbound, POSTGRES_DB: outbound}
+  #   volumes: [pgdata:/var/lib/postgresql/data]
+  #   restart: unless-stopped
+# volumes:
+#   pgdata:

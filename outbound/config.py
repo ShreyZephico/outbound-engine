@@ -1,0 +1,203 @@
+"""Runtime configuration: environment variables + config/icp.yaml."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import yaml
+from dotenv import load_dotenv
+
+def _find_root() -> Path:
+    """Project root = $OUTBOUND_HOME, else the cwd if it has config/, else the source checkout."""
+    env = os.getenv("OUTBOUND_HOME")
+    if env:
+        return Path(env).resolve()
+    if (Path.cwd() / "config").is_dir():
+        return Path.cwd().resolve()
+    return Path(__file__).resolve().parent.parent
+
+
+ROOT = _find_root()
+
+
+def _bool(name: str, default: bool) -> bool:
+    v = os.getenv(name)
+    if v is None or v.strip() == "":
+        return default
+    return v.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _int(name: str, default: int) -> int:
+    v = os.getenv(name)
+    return int(v) if v not in (None, "") else default
+
+
+def _float(name: str, default: float) -> float:
+    v = os.getenv(name)
+    return float(v) if v not in (None, "") else default
+
+
+def _str(name: str, default: str = "") -> str:
+    v = os.getenv(name)
+    return v.strip() if v not in (None, "") else default
+
+
+def _range(name: str, default: str) -> tuple[int, int]:
+    a, b = _str(name, default).split("-")
+    return int(a), int(b)
+
+
+def _path(name: str, default: str) -> Path:
+    p = Path(_str(name, default))
+    return p if p.is_absolute() else ROOT / p
+
+
+@dataclass
+class Settings:
+    # safety
+    dry_run: bool = True
+    auto_reply_enabled: bool = False
+    mock_mode: bool = False
+    # claude
+    anthropic_api_key: str = ""
+    model_writer: str = "claude-sonnet-5-5"
+    model_fast: str = "claude-haiku-5-5"
+    # apollo
+    apollo_api_key: str = ""
+    apollo_people_search_path: str = "/mixed_people/api_search"
+    apollo_enrich_orgs: bool = False
+    # instantly
+    instantly_api_key: str = ""
+    instantly_campaign_id: str = ""
+    instantly_body_format: str = "html"
+    instantly_blocklist_path: str = "/block-lists-entries"
+    # linkedin
+    linkedin_provider: str = "none"
+    apify_token: str = ""
+    apify_profile_actor: str = ""
+    apify_profile_input: str = '{"profileUrls": ["{url}"]}'
+    apify_posts_actor: str = ""
+    apify_posts_input: str = '{"profileUrls": ["{url}"], "maxPosts": 3}'
+    # notifications / server
+    slack_webhook_url: str = ""
+    public_base_url: str = "http://localhost:8000"
+    database_url: str = "sqlite:///data/outbound.db"
+    webhook_secret: str = ""
+    admin_user: str = "admin"
+    admin_password: str = ""
+    # volume & pacing
+    daily_new_leads: int = 100
+    max_org_pages_per_run: int = 5
+    contacts_per_company: int = 1
+    domain_cooldown_days: int = 180
+    icp_min_score: int = 7
+    sourcing_time: str = "06:00"
+    guardrails_time: str = "00:05"
+    # the zone the daily jobs (sourcing, guardrails) run in: Zephico works on India time
+    schedule_timezone: str = "Asia/Kolkata"
+    # fallback for a PROSPECT whose own timezone is unknown (emails land in their business hours)
+    default_timezone: str = "America/New_York"
+    business_hours: tuple[int, int] = (9, 17)
+    reply_delay_minutes: tuple[int, int] = (15, 60)
+    # guardrails
+    bounce_rate_max: float = 0.03
+    unsub_rate_max: float = 0.015
+    circuit_min_sends: int = 50
+    guardrail_window_days: int = 3
+    classify_min_confidence: float = 0.75
+    learning_every_n_sends: int = 500
+    learning_min_sample: int = 60
+    # files
+    icp_file: Path = ROOT / "config/icp.yaml"
+    kb_dir: Path = ROOT / "config/knowledge_base"
+    suppression_file: Path = ROOT / "config/suppression.txt"
+    # loaded from icp.yaml
+    icp: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.schedule_timezone)
+
+    @property
+    def offer(self) -> dict[str, Any]:
+        return self.icp.get("offer", {})
+
+    @property
+    def copy_rules(self) -> dict[str, Any]:
+        return self.icp.get("copy_rules", {})
+
+    @property
+    def apollo_filters(self) -> dict[str, Any]:
+        return self.icp.get("apollo", {})
+
+    def apify_input(self, which: str, url: str) -> dict[str, Any]:
+        raw = self.apify_profile_input if which == "profile" else self.apify_posts_input
+        return json.loads(raw.replace("{url}", url))
+
+
+def load_settings(env_file: str | Path | None = None, **overrides: Any) -> Settings:
+    load_dotenv(env_file or ROOT / ".env", override=False)
+    s = Settings(
+        dry_run=_bool("DRY_RUN", True),
+        auto_reply_enabled=_bool("AUTO_REPLY_ENABLED", False),
+        mock_mode=_bool("MOCK_MODE", False),
+        anthropic_api_key=_str("ANTHROPIC_API_KEY"),
+        model_writer=_str("CLAUDE_MODEL_WRITER", "claude-sonnet-5-5"),
+        model_fast=_str("CLAUDE_MODEL_FAST", "claude-haiku-5-5"),
+        apollo_api_key=_str("APOLLO_API_KEY"),
+        apollo_people_search_path=_str("APOLLO_PEOPLE_SEARCH_PATH", "/mixed_people/api_search"),
+        apollo_enrich_orgs=_bool("APOLLO_ENRICH_ORGS", False),
+        instantly_api_key=_str("INSTANTLY_API_KEY"),
+        instantly_campaign_id=_str("INSTANTLY_CAMPAIGN_ID"),
+        instantly_body_format=_str("INSTANTLY_BODY_FORMAT", "html"),
+        instantly_blocklist_path=_str("INSTANTLY_BLOCKLIST_PATH", "/block-lists-entries"),
+        linkedin_provider=_str("LINKEDIN_PROVIDER", "none").lower(),
+        apify_token=_str("APIFY_TOKEN"),
+        apify_profile_actor=_str("APIFY_PROFILE_ACTOR"),
+        apify_profile_input=_str("APIFY_PROFILE_INPUT", '{"profileUrls": ["{url}"]}'),
+        apify_posts_actor=_str("APIFY_POSTS_ACTOR"),
+        apify_posts_input=_str("APIFY_POSTS_INPUT", '{"profileUrls": ["{url}"], "maxPosts": 3}'),
+        slack_webhook_url=_str("SLACK_WEBHOOK_URL"),
+        public_base_url=_str("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/"),
+        database_url=_str("DATABASE_URL", "sqlite:///data/outbound.db"),
+        webhook_secret=_str("WEBHOOK_SECRET"),
+        admin_user=_str("ADMIN_USER", "admin"),
+        admin_password=_str("ADMIN_PASSWORD"),
+        daily_new_leads=_int("DAILY_NEW_LEADS", 100),
+        max_org_pages_per_run=_int("MAX_ORG_PAGES_PER_RUN", 5),
+        contacts_per_company=_int("CONTACTS_PER_COMPANY", 1),
+        domain_cooldown_days=_int("DOMAIN_COOLDOWN_DAYS", 180),
+        icp_min_score=_int("ICP_MIN_SCORE", 7),
+        sourcing_time=_str("SOURCING_TIME", "06:00"),
+        guardrails_time=_str("GUARDRAILS_TIME", "00:05"),
+        schedule_timezone=_str("SCHEDULE_TIMEZONE", "Asia/Kolkata"),
+        default_timezone=_str("DEFAULT_TIMEZONE", "America/New_York"),
+        business_hours=_range("BUSINESS_HOURS", "9-17"),
+        reply_delay_minutes=_range("REPLY_DELAY_MINUTES", "15-60"),
+        bounce_rate_max=_float("BOUNCE_RATE_MAX", 0.03),
+        unsub_rate_max=_float("UNSUB_RATE_MAX", 0.015),
+        circuit_min_sends=_int("CIRCUIT_MIN_SENDS", 50),
+        guardrail_window_days=_int("GUARDRAIL_WINDOW_DAYS", 3),
+        classify_min_confidence=_float("CLASSIFY_MIN_CONFIDENCE", 0.75),
+        learning_every_n_sends=_int("LEARNING_EVERY_N_SENDS", 500),
+        learning_min_sample=_int("LEARNING_MIN_SAMPLE", 60),
+        icp_file=_path("ICP_FILE", "config/icp.yaml"),
+        kb_dir=_path("KB_DIR", "config/knowledge_base"),
+        suppression_file=_path("SUPPRESSION_FILE", "config/suppression.txt"),
+    )
+    for k, v in overrides.items():
+        setattr(s, k, v)
+    if s.icp_file.exists():
+        s.icp = yaml.safe_load(s.icp_file.read_text(encoding="utf-8")) or {}
+    # sqlite relative path -> anchor at project root so CLI works from any cwd
+    if s.database_url.startswith("sqlite:///") and not s.database_url.startswith("sqlite:////"):
+        rel = s.database_url[len("sqlite:///"):]
+        if rel != ":memory:":
+            p = ROOT / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            s.database_url = f"sqlite:///{p}"
+    return s

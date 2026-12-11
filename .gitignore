@@ -1,0 +1,10 @@
+.env
+data/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+linkedin-tasks.csv
+.venv/
+.vscode/
+*.pyc
+*.db

@@ -1,0 +1,1378 @@
+"""FastAPI app: Instantly webhook receiver, review dashboard, approval pages, stats, LinkedIn task export."""
+from __future__ import annotations
+
+import base64
+import contextvars
+import csv
+import hashlib
+import hmac
+import io
+import logging
+import os
+import secrets
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from sqlalchemy import desc, func, or_, select
+
+from . import ui
+from .db import AuditLog, Company, Lead, LeadStatus, Reply, ScheduledAction, Suppression
+from .engine import Engine, build_engine
+from .loops.replies import approve_action, ingest_webhook, process_event, reject_action
+from .loops.sourcing import push_lead
+
+log = logging.getLogger("outbound.app")
+security = HTTPBasic(auto_error=False)
+E = ui.E
+
+# True while serving a request made with the read-only "viewer" login (for people giving feedback).
+VIEWER = contextvars.ContextVar("viewer", default=False)
+VIEWER_USER = "viewer"
+
+
+def viewer_password(e: Engine) -> str:
+    """VIEWER_PASSWORD from the environment, else one generated once and kept in the DB."""
+    pw = os.getenv("VIEWER_PASSWORD", "").strip()
+    if pw:
+        return pw
+    pw = e.db.kv_get("viewer_password")
+    if not pw:
+        pw = secrets.token_urlsafe(9)
+        e.db.kv_set("viewer_password", pw)
+    return pw
+
+
+SESSION_COOKIE = "ob_session"
+SESSION_DAYS = 7
+
+
+def _session_key(e: Engine) -> bytes:
+    # changing either password signs everyone out
+    return hashlib.sha256(f"{e.s.admin_password}|{viewer_password(e)}|session".encode()).digest()
+
+
+def make_session(e: Engine, role: str) -> str:
+    exp = int(time.time()) + SESSION_DAYS * 86400
+    msg = f"{role}|{exp}"
+    return msg + "|" + hmac.new(_session_key(e), msg.encode(), hashlib.sha256).hexdigest()
+
+
+def session_role(e: Engine, cookie: str | None) -> str | None:
+    """'admin' / 'viewer' for a valid, unexpired session cookie, else None."""
+    try:
+        role, exp, sig = (cookie or "").split("|")
+        good = hmac.new(_session_key(e), f"{role}|{exp}".encode(), hashlib.sha256).hexdigest()
+        if role in ("admin", "viewer") and hmac.compare_digest(sig, good) and int(exp) > time.time():
+            return role
+    except (ValueError, AttributeError):
+        pass
+    return None
+
+
+def _basic(header: str) -> tuple[str, str]:
+    if not header.lower().startswith("basic "):
+        return "", ""
+    try:
+        user, _, pw = base64.b64decode(header[6:]).decode("utf-8").partition(":")
+        return user, pw
+    except Exception:
+        return "", ""
+
+
+def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -> FastAPI:
+    state: dict[str, Any] = {"eng": eng}
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if state["eng"] is None:
+            state["eng"] = build_engine()
+        sched = None
+        run = start_scheduler if start_scheduler is not None else os.getenv("RUN_SCHEDULER", "true").lower() != "false"
+        if run:
+            from .scheduler import Scheduler
+            sched = Scheduler(state["eng"])
+            sched.start()
+        yield
+        if sched:
+            sched.stop()
+
+    # no public API docs: they would list every URL of a private dashboard
+    app = FastAPI(title="Outbound Engine v2", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def viewer_guard(request: Request, call_next):
+        e = state["eng"]
+        user, pw = _basic(request.headers.get("authorization", ""))
+        is_viewer = bool(e and ((user == VIEWER_USER and pw and secrets.compare_digest(pw, viewer_password(e)))
+                                or (not user and session_role(e, request.cookies.get(SESSION_COOKIE)) == "viewer")))
+        if is_viewer and request.method not in ("GET", "HEAD") and request.url.path not in ("/login", "/logout"):
+            return HTMLResponse("<h3>View-only access</h3><p>This login can look around but cannot change anything. "
+                                "<a href='javascript:history.back()'>Go back</a></p>", status_code=403)
+        token = VIEWER.set(is_viewer)
+        try:
+            resp = await call_next(request)
+        finally:
+            VIEWER.reset(token)
+        # private pages: never cache (so Back after Log out shows nothing), never index, never frame
+        resp.headers["Cache-Control"] = "no-store, private"
+        resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "same-origin"
+        return resp
+
+    def engine() -> Engine:
+        return state["eng"]
+
+    def csrf_token(e: Engine) -> str:
+        return hmac.new((e.s.admin_password or "dev").encode(), b"csrf", hashlib.sha256).hexdigest()[:32]
+
+    def check_login(e: Engine, user: str, pw: str) -> str | None:
+        if secrets.compare_digest(user, e.s.admin_user or "") and e.s.admin_password and \
+                secrets.compare_digest(pw, e.s.admin_password):
+            return "admin"
+        if user == VIEWER_USER and pw and secrets.compare_digest(pw, viewer_password(e)):
+            return "viewer"
+        return None
+
+    def admin(request: Request, creds: HTTPBasicCredentials | None = Depends(security),
+              e: Engine = Depends(engine)) -> Engine:
+        if not e.s.admin_password:
+            if e.s.mock_mode:
+                return e
+            raise HTTPException(503, "Set ADMIN_PASSWORD to use the dashboard")
+        if session_role(e, request.cookies.get(SESSION_COOKIE)):
+            return e
+        ok = creds and secrets.compare_digest(creds.username, e.s.admin_user) and \
+            secrets.compare_digest(creds.password, e.s.admin_password)
+        viewer = creds and creds.username == VIEWER_USER and secrets.compare_digest(creds.password, viewer_password(e))
+        if not ok and not viewer:
+            if request.method == "GET" and "text/html" in request.headers.get("accept", ""):
+                nxt = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+                raise HTTPException(303, "sign in", headers={"Location": f"/login?next={quote(nxt)}"})
+            raise HTTPException(401, "auth required")
+        return e
+
+    def check_csrf(e: Engine, token: str) -> None:
+        if not hmac.compare_digest(token or "", csrf_token(e)):
+            raise HTTPException(403, "bad csrf token")
+
+    # ----------------------------------------------------------------- public
+    @app.get("/health")
+    def health(e: Engine = Depends(engine)):
+        # public uptime check only: says nothing about how the system is set up (that's on /system)
+        return {"ok": True}
+
+    @app.post("/webhooks/instantly")
+    async def instantly_webhook(request: Request, bg: BackgroundTasks, e: Engine = Depends(engine)):
+        supplied = request.headers.get("x-webhook-secret") or request.query_params.get("secret") or ""
+        if e.s.webhook_secret:
+            if not hmac.compare_digest(supplied, e.s.webhook_secret):
+                raise HTTPException(401, "bad webhook secret")
+        elif not e.s.mock_mode:
+            raise HTTPException(503, "Set WEBHOOK_SECRET before exposing this endpoint")
+        body = await request.json()
+        items = body if isinstance(body, list) else [body]
+        accepted = dupes = 0
+        for p in items:
+            if not isinstance(p, dict):
+                continue
+            ev_id, new = ingest_webhook(e, p)
+            if new:
+                accepted += 1
+                bg.add_task(process_event, e, ev_id)
+            else:
+                dupes += 1
+        return {"accepted": accepted, "duplicates": dupes}
+
+    # ------------------------------------------------------------------ helpers
+    def page(e: Engine, *, title: str, active: str, body: str, msg: str | None = None,
+             tone: str = "green") -> HTMLResponse:
+        counts = e.db.status_counts()
+        with e.db.session() as s:
+            waiting = s.scalar(select(func.count()).select_from(ScheduledAction)
+                               .where(ScheduledAction.status == "awaiting_approval",
+                                      ScheduledAction.kind != "reengage")) or 0
+            fu_attention = s.scalar(select(func.count()).select_from(ScheduledAction).where(
+                ScheduledAction.kind == "reengage",
+                or_(ScheduledAction.status == "awaiting_approval",
+                    (ScheduledAction.status == "pending") & (ScheduledAction.run_at <= e.now())))) or 0
+        breaker = e.db.kv_get("circuit_open")
+        mode = {"dry_run": e.s.dry_run, "auto_reply": e.s.auto_reply_enabled, "mock": e.s.mock_mode,
+                "breaker": (breaker or {}).get("reason") if breaker else None}
+        nav_counts = {"dashboard": counts.get(LeadStatus.READY, 0), "approvals": waiting, "followups": fu_attention}
+        company = (e.s.offer or {}).get("company_name") or "Outbound"
+        return HTMLResponse(ui.layout(title=title, active=active, body=body, company=company, mode=mode,
+                                      counts=nav_counts, flash=msg, flash_tone=tone if tone in ("green", "red") else "green",
+                                      viewer=VIEWER.get()))
+
+    def back(path: str, msg: str, tone: str = "green") -> RedirectResponse:
+        sep = "&" if "?" in path else "?"
+        return RedirectResponse(f"{path}{sep}msg={quote(msg)}&tone={tone}", status_code=303)
+
+    def safe_next(nxt: str | None, default: str = "/review") -> str:
+        return nxt if nxt and nxt.startswith("/") and not nxt.startswith("//") else default
+
+    # ------------------------------------------------------------------ login
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page(request: Request, next: str = "/review", error: str = "", e: Engine = Depends(engine)):
+        if session_role(e, request.cookies.get(SESSION_COOKIE)):
+            return RedirectResponse(safe_next(next), status_code=303)
+        company = (e.s.offer or {}).get("company_name") or "Outbound"
+        return HTMLResponse(ui.login_page(company=company, next=safe_next(next), error=error))
+
+    @app.post("/login")
+    def login_submit(request: Request, username: str = Form(""), password: str = Form(""), next: str = Form("/review"),
+                     e: Engine = Depends(engine)):
+        role = check_login(e, username.strip(), password)
+        if not role:
+            time.sleep(1)  # slow down password guessing
+            return RedirectResponse(f"/login?error=1&next={quote(safe_next(next))}", status_code=303)
+        e.db.audit("dashboard_login", None, role=role)
+        r = RedirectResponse(safe_next(next), status_code=303)
+        https = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
+        r.set_cookie(SESSION_COOKIE, make_session(e, role), max_age=SESSION_DAYS * 86400, httponly=True,
+                     samesite="lax", secure=https)
+        return r
+
+    @app.get("/logout")
+    def logout():
+        r = RedirectResponse("/login", status_code=303)
+        r.delete_cookie(SESSION_COOKIE)
+        return r
+
+    # ------------------------------------------------------------------ admin
+    @app.get("/")
+    def root():
+        return RedirectResponse("/review", status_code=307)
+
+    @app.get("/stats")
+    def stats(e: Engine = Depends(admin)):
+        with e.db.session() as s:
+            intents: dict[str, int] = {}
+            for (i,) in s.execute(select(Reply.intent)).all():
+                intents[i or "unclassified"] = intents.get(i or "unclassified", 0) + 1
+            pending = s.scalars(select(ScheduledAction).where(
+                ScheduledAction.status.in_(["awaiting_approval", "pending"]))).all()
+        return {"leads_by_status": e.db.status_counts(), "replies_by_intent": intents,
+                "actions": {"awaiting_approval": sum(a.status == "awaiting_approval" for a in pending),
+                            "scheduled": sum(a.status == "pending" for a in pending)},
+                "circuit_open": e.db.kv_get("circuit_open"), "last_guardrails": e.db.kv_get("last_guardrails"),
+                "copy_learnings": e.db.kv_get("copy_learnings", []), "claude_usage_this_process": e.brain.usage}
+
+    @app.get("/report", response_class=HTMLResponse)
+    def report(e: Engine = Depends(admin)):
+        """The /stats numbers in plain words, with colours and bars, for people rather than programs."""
+        now = e.now()
+        counts = e.db.status_counts()
+        total = sum(counts.values()) or 0
+        with e.db.session() as s:
+            intents: dict[str, int] = {}
+            for (i,) in s.execute(select(Reply.intent)).all():
+                intents[i or "OTHER"] = intents.get(i or "OTHER", 0) + 1
+            waiting = s.scalar(select(func.count()).select_from(ScheduledAction)
+                               .where(ScheduledAction.status == "awaiting_approval")) or 0
+            sched = s.scalar(select(func.count()).select_from(ScheduledAction)
+                             .where(ScheduledAction.status == "pending")) or 0
+        breaker = e.db.kv_get("circuit_open")
+        g = e.db.kv_get("last_guardrails") or {}
+        learnings = e.db.kv_get("copy_learnings", []) or []
+        u = e.brain.usage or {}
+        n_replies = sum(intents.values())
+
+        def bar(n: int, of: int, tone: str) -> str:
+            pct = (100 * n / of) if of else 0
+            return (f'<div class="rbar"><div class="rbar-track"><div class="rbar-fill" style="width:{pct:.1f}%;'
+                    f'background:var(--{_TONE_VAR_NAME.get(tone, "slate")})"></div></div><span>{pct:.0f}%</span></div>')
+
+        # 1) leads
+        lead_rows = [[ui.status_badge(st), f'<b class="rnum">{n}</b>', bar(n, total, ui.STATUS.get(st, ("", "slate"))[1]),
+                      f'<span class="small muted">{E(ui.STATUS.get(st, ("", "", ""))[2])}</span>',
+                      f'<a class="btn btn-ghost btn-sm" href="/leads?status={quote(st)}">View {ui.icon("arrow-right", 14)}</a>']
+                     for st, n in sorted(counts.items(), key=lambda kv: -kv[1])]
+        leads_html = (ui.table(["Status", "Leads", "Share", "What it means", ""], lead_rows) if lead_rows
+                      else f'<div class="card">{ui.empty("No leads yet", "Run sourcing to fill the pipeline.", "users")}</div>')
+        # 2) replies
+        rep_rows = [[ui.intent_badge(k), f'<b class="rnum">{n}</b>', bar(n, n_replies, ui.INTENT.get(k, ("", "slate"))[1]),
+                     f'<span class="small muted">{E(_INTENT_HELP.get(k, ""))}</span>',
+                     f'<a class="btn btn-ghost btn-sm" href="/replies?intent={quote(k)}">View {ui.icon("arrow-right", 14)}</a>']
+                    for k, n in sorted(intents.items(), key=lambda kv: -kv[1])]
+        reps_html = (ui.table(["Type", "Replies", "Share", "What happens", ""], rep_rows) if rep_rows
+                     else f'<div class="card">{ui.empty("No replies yet", "Replies from prospects will be counted here.", "message")}</div>')
+        # 3) health
+        sent = g.get("sent") or 0
+        min_sends = e.s.circuit_min_sends
+
+        def rate_row(label: str, val: float, limit: float | None, help_txt: str) -> str:
+            v = (val or 0) * 100
+            if limit is None:
+                verdict = ui.chip("For info", "slate")
+            elif sent < min_sends:
+                verdict = ui.chip("Not judged yet", "slate")
+            else:
+                verdict = ui.chip("OK", "green") if (val or 0) <= limit else ui.chip("Too high", "red")
+            lim = f'<span class="small muted"> · limit {limit * 100:.1f}%</span>' if limit is not None else ""
+            return (f'<div class="hrow"><div><b>{E(label)}</b><span class="small muted">{E(help_txt)}</span></div>'
+                    f'<div class="hval"><b class="rnum">{v:.1f}%</b>{lim}</div><div>{verdict}</div></div>')
+        breaker_html = (
+            f'<div class="banner t-red" style="margin:0">{ui.icon("alert")}<div><b>Sending is paused.</b> '
+            f'{E((breaker or {}).get("reason", ""))} Fix the problem, then reset the circuit breaker.</div></div>'
+            if breaker else
+            f'<div class="banner t-green" style="margin:0">{ui.icon("shield")}<div><b>All clear.</b> The circuit breaker is closed, '
+            f'so nothing is blocking sending. It trips on its own if bounces or unsubscribes get too high.</div></div>')
+        checked_at = g.get("at")
+        try:
+            checked_dt = datetime.fromisoformat(checked_at) if checked_at else None
+        except ValueError:
+            checked_dt = None
+        win = (g.get("window") or "").split("..")
+        win_txt = f"{_ist_date(win[0])} to {_ist_date(win[1])}" if len(win) == 2 else (g.get("window") or "-")
+        judge = (f"Only {sent} email{'s' if sent != 1 else ''} sent in this period. The safety check needs at least "
+                 f"{min_sends} before it can judge, so the rates below are not judged yet."
+                 if sent < min_sends else f"{sent} emails sent in this period, enough to judge.")
+        health_html = (
+            f'<div class="card card-pad">{breaker_html}'
+            f'<dl class="kv" style="margin-top:16px"><dt>Last checked</dt><dd>'
+            f'{E(ui.when(checked_dt, ui.VIEWER_TZ)) + " " + E(ui.tz_label(ui.VIEWER_TZ)) + " · " + ui.rel(checked_dt, now) if checked_dt else "Never"}</dd>'
+            f'<dt>Period checked</dt><dd>{E(win_txt)}</dd><dt>Emails sent</dt><dd>{sent}</dd></dl>'
+            f'<p class="small muted" style="margin:12px 0 4px">{E(judge)}</p>'
+            + rate_row("Bounce rate", g.get("bounce_rate"), e.s.bounce_rate_max, "Emails that came back because the address is wrong")
+            + rate_row("Unsubscribe rate", g.get("unsub_rate"), e.s.unsub_rate_max, "People who asked to be removed")
+            + rate_row("Reply rate", g.get("reply_rate"), None, "People who wrote back")
+            + '</div>')
+        # 4) learning
+        lr = g.get("learning") or {}
+        have, nxt = lr.get("have", 0) or 0, lr.get("next_at", 500) or 500
+        pct = min(100, 100 * have / nxt) if nxt else 0
+        learn_html = (
+            f'<div class="card card-pad"><p style="margin:0 0 10px">Every <b>{nxt}</b> emails, Claude looks at which emails got '
+            f'the most replies and writes new rules for future emails.</p>'
+            f'<div class="rbar big"><div class="rbar-track"><div class="rbar-fill" style="width:{pct:.1f}%;background:var(--indigo)"></div></div>'
+            f'<span>{have} / {nxt}</span></div>'
+            f'<p class="small muted" style="margin:8px 0 0">{nxt - have} more emails until the next review.</p>'
+            + ('<div class="field" style="margin-top:14px">Rules learned so far</div><ul style="margin:0;padding-left:18px">'
+               + "".join(f"<li>{E(x)}</li>" for x in learnings) + "</ul>" if learnings
+               else '<p class="small muted" style="margin:10px 0 0">No rules learned yet.</p>')
+            + '</div>')
+        # 5) claude
+        calls = u.get("calls", 0)
+        claude_html = (
+            f'<div class="card card-pad"><div class="mini-stats">'
+            f'<div><small>Calls to Claude</small><b>{calls}</b></div>'
+            f'<div><small>Text sent to Claude</small><b>{u.get("input_tokens", 0):,}</b><span>tokens</span></div>'
+            f'<div><small>Text Claude wrote</small><b>{u.get("output_tokens", 0):,}</b><span>tokens</span></div>'
+            f'<div><small>Re-used (90% cheaper)</small><b>{u.get("cache_read_tokens", 0):,}</b><span>tokens</span></div></div>'
+            f'<p class="small muted" style="margin:12px 0 0">Counts only what this server did since it was last started '
+            f'(a token is about ¾ of a word). Commands run in a terminal are not included. '
+            f'For the real bill, open <b>console.anthropic.com → Usage</b>.</p></div>')
+        top = ('<div class="stats">'
+               + ui.stat("Leads", total, "users", "indigo", "/leads", "All leads in the system")
+               + ui.stat("Replies", n_replies, "message", "violet", "/replies", "From prospects")
+               + ui.stat("Waiting for you", waiting, "check-circle", "amber", "/approvals", "Drafts to approve")
+               + ui.stat("Scheduled", sched, "calendar", "blue", "/followups", "Follow-ups and sends")
+               + ui.stat("Emails sent", sent, "send", "green", None, "In the last safety check")
+               + ui.stat("Sending", "Paused" if breaker else "OK", "shield", "red" if breaker else "green", None, "Circuit breaker")
+               + '</div>')
+        body = (
+            f'<div class="list-bar"><p class="sec-sub">A plain-English summary of everything the engine has done. '
+            f'Updated live each time you open this page.</p>'
+            f'<div class="actions"><button class="btn btn-ghost btn-sm" onclick="window.print()">{ui.icon("download", 14)} Print / save as PDF</button>'
+            f'<a class="btn btn-ghost btn-sm" href="/stats" target="_blank" title="Machine-readable, for developers">'
+            f'{ui.icon("external", 14)} JSON (developers)</a></div></div>'
+            + top
+            + ui.section("1. Leads by status", leads_html, count=total, sub="Where every lead is right now.")
+            + ui.section("2. Replies by type", reps_html, count=n_replies, sub="How Claude understood each reply.")
+            + ui.section("3. Sending health", health_html, sub="The daily safety check that protects your email domains.")
+            + '<div class="grid-2" style="margin-top:28px;align-items:stretch"><div>'
+            + ui.section("4. Learning", learn_html, sub="How Claude improves the emails over time.")
+            + '</div><div>'
+            + ui.section("5. Claude usage", claude_html, sub="Since the server was last restarted.")
+            + '</div></div>')
+        return page(e, title="Stats report", active="system", body=body)
+
+    # ----------------------------------------------------------- dashboard
+    @app.get("/review", response_class=HTMLResponse)
+    def review(msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
+        tok = csrf_token(e)
+        now = e.now()
+        counts = e.db.status_counts()
+        with e.db.session() as s:
+            ready = s.scalars(select(Lead).where(Lead.status == LeadStatus.READY)
+                              .order_by(desc(Lead.icp_score)).limit(100)).all()
+            approvals = s.scalars(select(ScheduledAction).where(ScheduledAction.status == "awaiting_approval")
+                                  .order_by(ScheduledAction.created_at)).all()
+            appr = [(a, s.get(Lead, a.lead_id)) for a in approvals]
+            appr.sort(key=lambda x: 0 if (x[1] and x[1].status == LeadStatus.HANDED_OFF) else 1)
+            replies = s.execute(select(Reply, Lead).join(Lead, Reply.lead_id == Lead.id, isouter=True)
+                                .order_by(desc(Reply.created_at)).limit(6)).all()
+            n_replies = s.scalar(select(func.count()).select_from(Reply)) or 0
+
+            upcoming = s.scalars(select(ScheduledAction).where(ScheduledAction.status == "pending")
+                                 .order_by(ScheduledAction.run_at).limit(3)).all()
+            up = [(a, s.get(Lead, a.lead_id)) for a in upcoming]
+            replied_leads = s.scalar(select(func.count(func.distinct(Reply.lead_id)))) or 0
+
+            todo = [_todo_for(a, l, now) for a, l in appr if l]
+            if ready:
+                n = len(ready)
+                todo.append(_todo("mail", "blue", f"{n} new lead{'s' if n != 1 else ''} to check",
+                                  "Read the email Claude wrote · Push to start emailing, or Reject",
+                                  "#ready", "Start"))
+            todo_html = ("".join(todo) if todo else
+                         f'<div class="done-all"><span class="todo-ic t-green">{ui.icon("check-circle", 20)}</span>'
+                         f'<span class="todo-txt"><b>All caught up</b><small>Nothing needs you right now. '
+                         f'New work shows up here by itself.</small></span></div>')
+
+            total = sum(counts.values())
+            low = counts.get(LeadStatus.DISCARDED_LOW_ICP, 0)
+            emailed = sum(counts.get(x, 0) for x in (
+                LeadStatus.QUEUED, LeadStatus.REPLIED, LeadStatus.INFO_REPLY_PENDING, LeadStatus.INFO_REPLIED,
+                LeadStatus.OOO, LeadStatus.NOT_NOW, LeadStatus.REFERRAL, LeadStatus.HANDED_OFF,
+                LeadStatus.DO_NOT_CONTACT, LeadStatus.BOUNCED))
+            steps = [("Found", total, "Companies found by Apollo", "/leads", "slate", "search"),
+                     ("Good fit", total - low, "Claude scored 7+ out of 10", "/leads", "blue", "target"),
+                     ("Emailed", emailed, "Email sequence started", "/leads?status=QUEUED", "indigo", "send"),
+                     ("Replied", replied_leads, "Wrote back to us", "/replies", "violet", "message"),
+                     ("Want to talk", counts.get(LeadStatus.HANDED_OFF, 0), "Hot leads, ready for a call",
+                      "/leads?status=HANDED_OFF", "green", "flame")]
+            arrow = f'<span class="j-arrow">{ui.icon("arrow-right", 16)}</span>'
+            journey = ('<div class="card"><div class="journey">' + arrow.join(
+                f'<a class="j-step" href="{h}"><span class="j-ic t-{tn}">{ui.icon(ic, 22)}</span>'
+                f'<span class="j-num">{n}</span><b>{E(lb)}</b><small>{E(hint)}</small></a>'
+                for lb, n, hint, h, tn, ic in steps) + '</div>'
+                f'<div class="j-foot"><span><i class="t-amber">{ui.icon("x", 12)}</i>{low} skipped · not a good fit</span>'
+                f'<span><i class="t-red">{ui.icon("ban", 12)}</i>{counts.get(LeadStatus.DO_NOT_CONTACT, 0) + counts.get(LeadStatus.BOUNCED, 0)} '
+                f'opted out or bounced</span><a href="/report">{ui.icon("activity", 14)} Full report {ui.icon("arrow-right", 13)}</a></div></div>')
+
+            rep_html = _reply_list(replies[:4], now) if replies else ui.empty(
+                "No replies yet", "When a prospect writes back, it shows up here.", "message")
+
+            up_rows = []
+            z = ZoneInfo(ui.VIEWER_TZ)
+            now_ist = now.replace(tzinfo=timezone.utc).astimezone(z)
+            hh, mm = (int(x) for x in e.s.sourcing_time.split(":")[:2])
+            nxt = now_ist.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if now_ist >= nxt or e.db.kv_get("last_run_sourcing") == now_ist.date().isoformat():
+                nxt += timedelta(days=1)
+            nxt_utc = nxt.astimezone(timezone.utc).replace(tzinfo=None)
+            up_rows.append(f'<div class="up-row"><span class="todo-ic t-blue" style="width:34px;height:34px">{ui.icon("search", 16)}</span>'
+                           f'<span style="flex:1"><b>Find new leads</b><small>Daily sourcing · {ui.ago(nxt_utc, now)} IST</small></span></div>')
+            for a, l in up:
+                if not l:
+                    continue
+                what = "Follow-up email" if a.kind == "reengage" else "Send approved reply"
+                up_rows.append(f'<a class="up-row" href="/approvals/{a.id}"><span class="todo-ic t-indigo" style="width:34px;height:34px">'
+                               f'{ui.icon("calendar" if a.kind == "reengage" else "send", 16)}</span>'
+                               f'<span style="flex:1;min-width:0"><b>{E(what)} · {E(l.full_name or l.email)}</b>'
+                               f'<small>{ui.ago(a.run_at, now)} IST · {E(ui.countdown(a.run_at, now))}</small></span></a>')
+            up_html = f'<div class="card list">{"".join(up_rows)}</div>'
+
+            hour = now_ist.hour
+            greet = "Good morning" if hour < 12 else "Good afternoon" if hour < 17 else "Good evening"
+            tags = [("Test mode: nothing is really sent" if e.s.dry_run else "Live: emails are being sent"),
+                    ("You approve every reply" if not e.s.auto_reply_enabled else "Replies send automatically"),
+                    ("Practice data" if e.s.mock_mode else "Real Apollo data")]
+            hello = (f'<div class="hello"><div><h2>{greet}</h2>'
+                     f'<p>{now_ist:%A}, {now_ist.day} {now_ist:%B %Y} · {now_ist.strftime("%I:%M %p").lstrip("0")} IST</p></div>'
+                     f'<div class="hello-tags">{"".join(f"<span>{E(x)}</span>" for x in tags)}</div></div>')
+
+            ready_html = "".join(_lead_card(l, tok, now) for l in ready)
+
+        body = (hello
+                + ui.section("Your to-do", f'<div class="card list">{todo_html}</div>', count=len(todo),
+                             sub="Only the things that need you. Click one to open it.")
+                + ui.section("How it's going", journey, sub="Every lead moves left to right. Click a number to see those leads.")
+                + '<div class="dash-2">'
+                + ui.section("Latest replies", f'<div class="card list">{rep_html}</div>', sub="What prospects wrote back, newest first.",
+                             action='<a class="btn btn-ghost btn-sm" href="/replies">See all</a>')
+                + ui.section("Coming up", up_html, sub="What the engine does next, on its own.")
+                + '</div>'
+                + (f'<div id="ready"></div>' + ui.section("New leads to check", f'<div class="stack">{ready_html}</div>',
+                   count=len(ready), sub="Read each email. Push starts the email sequence; Reject drops the lead.")
+                   if ready else ""))
+        return page(e, title="Dashboard", active="dashboard", body=body, msg=msg, tone=tone)
+
+    # ----------------------------------------------------------- leads
+    @app.get("/leads", response_class=HTMLResponse)
+    def leads(status: str | None = None, q: str | None = None, sort: str = "updated", dir: str = "desc",
+              msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
+        now = e.now()
+        sort = sort if sort in _LEAD_SORTS else "updated"
+        dir = "asc" if dir == "asc" else "desc"
+        counts = e.db.status_counts()
+        total = sum(counts.values())
+        with e.db.session() as s:
+            stmt = select(Lead).outerjoin(Company, Lead.company_id == Company.id)
+            if status:
+                stmt = stmt.where(Lead.status == status)
+            if q:
+                like = f"%{q.strip()}%"
+                stmt = stmt.where(or_(Lead.email.ilike(like), Lead.first_name.ilike(like), Lead.last_name.ilike(like),
+                                      Lead.title.ilike(like), Company.name.ilike(like), Company.domain.ilike(like)))
+            rows = s.scalars(stmt.order_by(desc(Lead.updated_at)).limit(500)).all()
+            # the next open follow-up per lead (drafted or scheduled)
+            fu: dict[int, ScheduledAction] = {}
+            for a in s.scalars(select(ScheduledAction).where(
+                    ScheduledAction.kind == "reengage",
+                    ScheduledAction.status.in_(["pending", "running", "awaiting_approval"]))
+                    .order_by(ScheduledAction.run_at)):
+                fu.setdefault(a.lead_id, a)
+            rows = _sort_leads(rows, sort, dir, fu)
+            table_rows = [[
+                f'<a class="cell-person" href="/leads/{l.id}">{ui.avatar(l.full_name, l.email)}'
+                f'<div><b>{E(l.full_name or l.email)}</b><span>{E(l.email)}</span></div></a>',
+                f'{E(l.title or "-")}<div class="small muted">{E(l.company.name if l.company else "")}</div>',
+                ui.status_badge(l.status),
+                ui.score_ring(l.icp_score),
+                E(ui.ANGLE.get(l.angle or "", (l.angle or "-").replace("_", " "))),
+                _followup_cell(fu.get(l.id), ui.VIEWER_TZ, now),
+                ui.ago(l.updated_at, now),
+            ] for l in rows]
+
+        def href(st: str | None = status, srt: str = sort, d: str = dir) -> str:
+            params = [f"status={quote(st)}" if st else "", f"q={quote(q)}" if q else "",
+                      "" if (srt, d) == ("updated", "desc") else f"sort={srt}&dir={d}"]
+            params = [p for p in params if p]
+            return "/leads" + ("?" + "&".join(params) if params else "")
+
+        filt = [("All", None, total)] + [(ui.STATUS.get(k, (k,))[0], k, v) for k, v in
+                                          sorted(counts.items(), key=lambda kv: -kv[1])]
+        filters = '<div class="filters">' + "".join(
+            f'<a class="filter{" on" if st == status else ""}" href="{E(href(st))}">{E(label)} <b>{n}</b></a>'
+            for label, st, n in filt) + "</div>"
+        opts = "".join(f'<option value="{k}"{" selected" if k == f"{sort}:{dir}" else ""}>{E(lbl)}</option>'
+                       for k, lbl in _SORT_MENU)
+        hidden = (f'<input type=hidden name=status value="{E(status)}">' if status else "") + \
+                 (f'<input type=hidden name=q value="{E(q)}">' if q else "")
+        sort_form = (f'<form class="sort-form" method=get action="/leads" onsubmit="var v=this.o.value.split(\':\');'
+                     f'this.sort.value=v[0];this.dir.value=v[1]">{hidden}'
+                     f'<input type=hidden name=sort value="{sort}"><input type=hidden name=dir value="{dir}">'
+                     f'{ui.icon("sort", 15)}<span>Sort by</span>'
+                     f'<select name=o aria-label="Sort leads" '
+                     f'onchange="var v=this.value.split(\':\');this.form.sort.value=v[0];this.form.dir.value=v[1];this.form.submit()">'
+                     f'{opts}</select></form>')
+        head = (f'<div class="list-bar"><p class="sec-sub">Showing {len(table_rows)} lead(s)'
+                f'{" matching <b>" + E(q) + "</b>" if q else ""}{". <a href=/leads>Clear search</a>" if q else ""}</p>'
+                f'{sort_form}</div>')
+        cols = [("Lead", "name"), ("Role / company", "company"), ("Status", "status"), ("Fit", "fit"),
+                ("Angle", "angle"), ("Follow-up", "followup"), ("Updated", "updated")]
+        heads = [ui.sort_head(lbl, key, sort, dir, lambda k, d: href(status, k, d)) for lbl, key in cols]
+        body = filters + head + (ui.table([c[0] for c in cols], table_rows, head_html=heads)
+                                 if table_rows else f'<div class="card">{ui.empty("No leads here", "Try another filter or search.", "users")}</div>')
+        return page(e, title="Leads", active="leads", body=body, msg=msg, tone=tone)
+
+    # ----------------------------------------------------------- follow-ups
+    @app.get("/followups", response_class=HTMLResponse)
+    def followups(dir: str = "asc", msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
+        now = e.now()
+        dir = "desc" if dir == "desc" else "asc"
+        with e.db.session() as s:
+            acts = s.scalars(select(ScheduledAction).where(ScheduledAction.kind == "reengage")).all()
+            items = [(a, s.get(Lead, a.lead_id)) for a in acts]
+            items = [(a, l) for a, l in items if l]
+            drafts = sorted([x for x in items if x[0].status == "awaiting_approval"], key=lambda x: x[0].run_at)
+            due = sorted([x for x in items if x[0].status in ("pending", "running") and x[0].run_at <= now],
+                         key=lambda x: x[0].run_at)
+            upcoming = sorted([x for x in items if x[0].status in ("pending", "running") and x[0].run_at > now],
+                              key=lambda x: x[0].run_at, reverse=dir == "desc")
+            history = sorted([x for x in items if x[0].status in ("done", "failed", "cancelled", "rejected")],
+                             key=lambda x: x[0].done_at or x[0].run_at, reverse=True)[:50]
+            n_sent = sum(1 for a, _ in history if a.status == "done")
+            n_cancel = sum(1 for a, _ in history if a.status in ("cancelled", "rejected"))
+            nums = ('<div class="card numrow">'
+                    + _num("To approve", len(drafts), "amber", "#drafts")
+                    + _num("Due now", len(due), "red", "#due")
+                    + _num("Upcoming", len(upcoming), "indigo", "#upcoming")
+                    + _num("Sent", n_sent, "green", "#history")
+                    + _num("Cancelled", n_cancel, "slate", "#history") + '</div>')
+            draft_html = "".join(_todo_for(a, l, now) for a, l in drafts)
+            due_html = "".join(_sched_row(a, l, now, ui.chip("Being written now", "red")) for a, l in due)
+            up_html = "".join(_sched_row(a, l, now) for a, l in upcoming)
+            hist_html = "".join(_sched_row(a, l, now, ui.action_badge(a.status), done=True) for a, l in history)
+        flip = (f'<a class="btn btn-ghost btn-sm" href="/followups?dir={"asc" if dir == "desc" else "desc"}#upcoming">'
+                f'{ui.icon("sort", 14)} {"Soonest first" if dir == "desc" else "Latest first"}</a>')
+        approve_step = "" if e.s.auto_reply_enabled else '<em>→</em><span><i>4</i>You approve it</span>'
+        body = (
+            '<div class="howto"><span><i>1</i>Prospect says "not now" or is away</span><em>→</em>'
+            '<span><i>2</i>Engine saves the date</span><em>→</em>'
+            '<span><i>3</i>On that day Claude writes the email</span>' + approve_step
+            + f'<em>→</em><span><i>{4 if e.s.auto_reply_enabled else 5}</i>Sent in the same email thread</span></div>'
+            + nums
+            + '<div id="drafts"></div>' + ui.section("Ready for your approval",
+                f'<div class="card list">{draft_html}</div>' if draft_html else _all_clear(
+                    "Nothing to approve right now", "When a follow-up date arrives, Claude's draft appears here."),
+                count=len(drafts), sub="Claude wrote these on the date the prospect asked for. Read, edit if needed, then send.")
+            + ('<div id="due"></div>' + ui.section("Due now", f'<div class="card list">{due_html}</div>', count=len(due),
+                sub="The date has arrived. Claude writes these within a minute while the server is running.") if due else "")
+            + '<div id="upcoming"></div>' + ui.section("Upcoming",
+                f'<div class="card list">{up_html}</div>' if up_html else _all_clear(
+                    "No follow-ups scheduled", "They appear when a prospect asks you to come back later.", "calendar"),
+                count=len(upcoming), action=flip if len(upcoming) > 1 else "",
+                sub="Times in IST. Each email reaches the prospect inside their own office hours.")
+            + '<div id="history"></div>' + ui.section("History",
+                f'<div class="card list">{hist_html}</div>' if hist_html else _all_clear(
+                    "No history yet", "Sent and cancelled follow-ups are listed here.", "clock"),
+                count=len(history), sub="Sent, cancelled or failed follow-ups, newest first.")
+        )
+        return page(e, title="Follow-ups", active="followups", body=body, msg=msg, tone=tone)
+
+    @app.get("/leads/{lead_id}", response_class=HTMLResponse)
+    def lead_detail(lead_id: int, msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
+        tok = csrf_token(e)
+        now = e.now()
+        with e.db.session() as s:
+            l = s.get(Lead, lead_id)
+            if not l:
+                raise HTTPException(404)
+            comp = l.company
+            cd = (comp.data if comp else {}) or {}
+            reps = s.scalars(select(Reply).where(Reply.lead_id == l.id).order_by(desc(Reply.created_at))).all()
+            audit = s.scalars(select(AuditLog).where(AuditLog.lead_id == l.id).order_by(desc(AuditLog.at)).limit(40)).all()
+            acts = s.scalars(select(ScheduledAction).where(ScheduledAction.lead_id == l.id)
+                             .order_by(desc(ScheduledAction.created_at))).all()
+
+            header = (f'<div class="card card-pad" style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">'
+                      f'{ui.avatar(l.full_name, l.email)}'
+                      f'<div style="flex:1;min-width:200px"><h2 style="font-size:19px">{E(l.full_name or l.email)}</h2>'
+                      f'<div class="muted">{E(l.title or "")}{" · " + E(comp.name) if comp and comp.name else ""}</div></div>'
+                      f'<div class="actions" style="align-items:center">{ui.status_badge(l.status)} {ui.score_ring(l.icp_score)}</div></div>')
+            actions = ""
+            if l.status == LeadStatus.READY:
+                actions = _push_reject_forms(l.id, tok, nxt=f"/leads/{l.id}")
+            copy = l.copy or {}
+            emails = (f'<div class="card lead">{_email_tabs(l, copy)}'
+                      f'{"<div class=lead-foot><span class=muted>Review the copy, then decide.</span>" + actions + "</div>" if actions else ""}</div>'
+                      if copy.get("email_step_1") else
+                      f'<div class="card">{ui.empty("No emails yet", "Claude writes the sequence once the lead passes the ICP check.", "mail")}</div>')
+            qa = copy.get("qa_errors")
+            qa_html = (f'<div class="banner t-red" style="margin-top:12px">{ui.icon("alert")}<div><b>QA failed:</b> '
+                       f'{E("; ".join(qa))}</div></div>' if qa else "")
+            rep_html = "".join(
+                f'<div class="card card-pad" style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+                f'{ui.intent_badge(r.intent, r.confidence)}<span class="small muted">{ui.ago(r.created_at, now)}</span></div>'
+                f'<blockquote class="quote" style="margin-top:10px">{E(r.text)}</blockquote>'
+                f'{"<p class=small style=margin:8px_0_0>" + E((r.classification or {}).get("summary", "")) + "</p>" if (r.classification or {}).get("summary") else ""}</div>'
+                for r in reps) or f'<div class="card">{ui.empty("No replies", "This lead has not replied yet.", "message")}</div>'
+            act_html = "".join(_action_row(a, l.timezone, now) for a in acts)
+            linkedin = f'<a href="{E(l.linkedin_url)}" target="_blank" rel="noopener">Profile {ui.icon("external", 13)}</a>' if l.linkedin_url else "-"
+            details = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">Details</h3><dl class="kv">'
+                       f'<dt>Email</dt><dd>{E(l.email)}</dd><dt>LinkedIn</dt><dd>{linkedin}</dd>'
+                       f'<dt>Timezone</dt><dd>{E(l.timezone or "-")}</dd>'
+                       f'<dt>Company</dt><dd>{E(comp.name if comp else "-")}</dd>'
+                       f'<dt>Domain</dt><dd>{E(comp.domain if comp else "-")}</dd>'
+                       f'<dt>Industry</dt><dd>{E(str(cd.get("industry") or "-"))}</dd>'
+                       f'<dt>Employees</dt><dd>{E(str(cd.get("employees") or "-"))}</dd>'
+                       f'<dt>Country</dt><dd>{E(str(cd.get("country") or "-"))}</dd>'
+                       f'<dt>Angle</dt><dd>{E(ui.ANGLE.get(l.angle or "", l.angle or "-"))}</dd>'
+                       f'<dt>Added</dt><dd>{ui.ago(l.created_at, now)}</dd></dl></div>')
+            why = (f'<div class="card card-pad" style="margin-top:16px"><h3 style="font-size:14px;margin-bottom:8px">'
+                   f'{ui.icon("sparkles", 16)} Why Claude scored it {l.icp_score if l.icp_score is not None else "-"}/10</h3>'
+                   f'<p class="small" style="margin:0;color:var(--text-2)">{E(l.icp_reasoning or "Not scored yet.")}</p></div>')
+            tl = "".join(f'<li><b>{E(a.event.replace("_", " "))}</b> <span class="muted">· {ui.ago(a.at, now)}</span>'
+                         f'{_audit_detail(a.detail)}</li>' for a in audit)
+            timeline = (f'<div class="card card-pad" style="margin-top:16px"><h3 style="font-size:14px;margin-bottom:12px">'
+                        f'Activity</h3>{"<ul class=timeline>" + tl + "</ul>" if tl else "<p class=muted>No activity yet.</p>"}</div>')
+        body = (f'<a class="back" href="/leads">{ui.icon("arrow-left", 15)} All leads</a>{header}'
+                f'<div class="grid-2" style="margin-top:20px"><div>'
+                + ui.section("Email sequence", emails + qa_html)
+                + ui.section("Replies", rep_html, count=len(reps))
+                + (ui.section("Scheduled & approvals", f'<div class="card list">{act_html}</div>', count=len(acts),
+                              sub="What the engine will do next for this lead, and when.") if act_html else "")
+                + f'</div><div>{details}{why}{timeline}</div></div>')
+        return page(e, title=l.full_name or "Lead", active="leads", body=body, msg=msg, tone=tone)
+
+    @app.post("/leads/{lead_id}/push")
+    def push(lead_id: int, csrf: str = Form(""), next: str = Form(""), e: Engine = Depends(admin)):
+        check_csrf(e, csrf)
+        dest = safe_next(next)
+        if not e.campaign_id:
+            return back(dest, "Can't push yet: INSTANTLY_CAMPAIGN_ID is not set in .env.", "red")
+        try:
+            push_lead(e, lead_id)
+        except Exception as ex:  # surface API/state errors to the user instead of a 500
+            log.exception("push failed")
+            return back(dest, f"Push failed: {ex}", "red")
+        return back(dest, "Lead pushed to the Instantly campaign.")
+
+    @app.post("/leads/{lead_id}/reject")
+    def reject_lead(lead_id: int, csrf: str = Form(""), next: str = Form(""), e: Engine = Depends(admin)):
+        check_csrf(e, csrf)
+        with e.db.session() as s:
+            lead = s.get(Lead, lead_id)
+            if lead and lead.status == LeadStatus.READY:
+                lead.status = LeadStatus.REJECTED
+        e.db.audit("rejected_in_review", lead_id)
+        return back(safe_next(next), "Lead rejected. It won't be contacted.")
+
+    # ----------------------------------------------------------- approvals
+    @app.get("/approvals", response_class=HTMLResponse)
+    def approvals_list(msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
+        now = e.now()
+        with e.db.session() as s:
+            waiting = s.scalars(select(ScheduledAction).where(ScheduledAction.status == "awaiting_approval",
+                                                              ScheduledAction.kind != "reengage")
+                                .order_by(ScheduledAction.created_at)).all()
+            appr = [(a, s.get(Lead, a.lead_id)) for a in waiting]
+            fu_wait = s.scalar(select(func.count()).select_from(ScheduledAction).where(
+                ScheduledAction.kind == "reengage", ScheduledAction.status == "awaiting_approval")) or 0
+            fu_sched = s.scalar(select(func.count()).select_from(ScheduledAction).where(
+                ScheduledAction.kind == "reengage", ScheduledAction.status.in_(["pending", "running"]))) or 0
+            appr.sort(key=lambda x: 0 if (x[1] and x[1].status == LeadStatus.HANDED_OFF) else 1)
+            sched = s.scalars(select(ScheduledAction).where(ScheduledAction.status.in_(["pending", "running"]),
+                                                            ScheduledAction.kind != "reengage")
+                              .order_by(ScheduledAction.run_at).limit(50)).all()
+            last_msg = {}
+            for a, l in appr:
+                if l and l.id not in last_msg:
+                    r = s.scalars(select(Reply).where(Reply.lead_id == l.id).order_by(desc(Reply.created_at))).first()
+                    last_msg[l.id] = r.text if r else ""
+            appr_html = "".join(_todo_for(a, l, now, last_msg.get(l.id, "")) for a, l in appr if l)
+            sched_html = ""
+            for a in sched:
+                sl = s.get(Lead, a.lead_id)
+                if not sl:
+                    continue
+                if a.payload.get("human_approved"):
+                    tag = ui.chip("Approved by you", "green")
+                elif a.kind == "reengage" and not e.s.auto_reply_enabled:
+                    tag = ui.chip("Draft comes to you first", "amber")
+                else:
+                    tag = ui.chip("Automatic", "slate")
+                sched_html += _sched_row(a, sl, now, tag)
+        n_sched = sched_html.count('class="srow"')
+        fu_note = ""
+        if fu_wait or fu_sched:
+            bits = ([f"{fu_wait} draft{'s' if fu_wait != 1 else ''} to approve"] if fu_wait else []) + \
+                   ([f"{fu_sched} scheduled"] if fu_sched else [])
+            fu_note = (f'<a class="todo card" href="/followups" style="margin-bottom:24px">'
+                       f'<span class="todo-ic t-indigo">{ui.icon("calendar", 20)}</span>'
+                       f'<span class="todo-txt"><b>Follow-ups have their own page</b>'
+                       f'<small>{E(" · ".join(bits))}</small></span>'
+                       f'<span class="btn btn-ghost btn-sm">Open Follow-ups {ui.icon("arrow-right", 14)}</span></a>')
+        body = ('<p class="sec-sub" style="margin:0 0 20px;font-size:13.5px">Replies to prospects\' messages. Claude writes, you decide. '
+                '<b>Nothing is sent until you open it and press Send.</b> Hot leads are always on top.</p>' + fu_note
+                + ui.section("Waiting for you", f'<div class="card list">{appr_html}</div>' if appr_html else _all_clear(
+                    "All caught up", "No replies are waiting for you."),
+                    count=len(appr), sub="Click one to read what they wrote and what Claude suggests.")
+                + ui.section("Scheduled to send", f'<div class="card list">{sched_html}</div>' if sched_html else _all_clear(
+                    "Nothing scheduled", "Approved replies wait here until it is office hours for the prospect.", "clock"),
+                    count=n_sched, sub="Times in IST. Each email reaches the prospect inside their own office hours."))
+        return page(e, title="Approvals", active="approvals", body=body, msg=msg, tone=tone)
+
+    @app.get("/approvals/{action_id}", response_class=HTMLResponse)
+    def approval_page(action_id: int, e: Engine = Depends(admin)):
+        now = e.now()
+        with e.db.session() as s:
+            a = s.get(ScheduledAction, action_id)
+            if not a:
+                raise HTTPException(404)
+            lead = s.get(Lead, a.lead_id)
+            last = s.scalars(select(Reply).where(Reply.lead_id == lead.id).order_by(desc(Reply.created_at))).first()
+            cls = (last.classification if last else {}) or {}
+            comp = lead.company
+            body_txt = a.payload.get("body", "")
+            subject = a.payload.get("subject", "")
+            status = a.status
+            flags = a.payload.get("flags") or []
+            hot = lead.status == LeadStatus.HANDED_OFF
+            questions = cls.get("questions") or []
+            kind, lead_tz = a.kind, lead.timezone
+            run_at, created_at, done_at = a.run_at, a.created_at, a.done_at
+            attempts, last_error = a.attempts, a.last_error
+            reason = a.payload.get("reason") or a.payload.get("note") or ""
+            human_ok = a.payload.get("human_approved", False)
+            who = (f'<div class="card card-pad"><div style="display:flex;gap:12px;align-items:center">'
+                   f'{ui.avatar(lead.full_name, lead.email)}<div style="min-width:0"><b>{E(lead.full_name or lead.email)}</b>'
+                   f'<div class="small muted">{E(lead.title or "")}{" · " + E(comp.name) if comp and comp.name else ""}</div></div></div>'
+                   f'<dl class="kv" style="margin-top:14px"><dt>Email</dt><dd>{E(lead.email)}</dd>'
+                   f'<dt>Status</dt><dd>{ui.status_badge(lead.status)}</dd><dt>Fit</dt><dd>{ui.score_ring(lead.icp_score)}</dd></dl>'
+                   f'<a class="btn btn-ghost btn-sm" style="margin-top:14px;width:100%" href="/leads/{lead.id}">Open lead</a></div>')
+            claude = (f'<div class="card card-pad" style="margin-top:16px"><h3 style="font-size:14px;margin-bottom:10px">'
+                      f'{ui.icon("sparkles", 16)} Claude\'s read</h3>'
+                      f'<div>{ui.intent_badge(cls.get("intent"), cls.get("confidence"))}</div>'
+                      f'<p class="small" style="margin:10px 0 0;color:var(--text-2)">{E(cls.get("summary", ""))}</p>'
+                      + (f'<div class="field" style="margin-top:12px">Questions asked</div><ul class="small" style="margin:0;padding-left:18px">'
+                         + "".join(f"<li>{E(q)}</li>" for q in questions) + "</ul>" if questions else "")
+                      + (f'<div class="field" style="margin-top:12px">Flags</div><div class="flag-list">'
+                         + "".join(ui.chip(f, "amber") for f in flags) + "</div>" if flags else "") + "</div>")
+            msg_html = (f'<div class="card card-pad"><div class="field">Their message · {ui.ago(last.created_at, now) if last else ""}</div>'
+                        f'<blockquote class="quote">{E(last.text if last else "")}</blockquote></div>')
+        hot_banner = (f'<div class="banner t-green">{ui.icon("flame")}<div><b>Hot lead.</b> They want to talk. '
+                      f'This thread is locked from automation, so reply personally and quickly.</div></div>' if hot else "")
+        flag_banner = (f'<div class="banner t-amber">{ui.icon("alert")}<div><b>Check carefully:</b> '
+                       f'{E(", ".join(flags))}. Claude only answers from the knowledge base; anything outside it needs you.</div></div>'
+                       if flags else "")
+        if status == "awaiting_approval":
+            editor = (f'<form method=post class="card card-pad editor">{ui.csrf_input(csrf_token(e))}'
+                      f'<div class="field">Subject</div><div style="margin-bottom:14px;font-weight:600">{E(subject) or "<span class=muted>(same thread)</span>"}</div>'
+                      f'<div class="field">Reply draft · edit freely before sending</div>'
+                      f'<textarea name=body id="draft" data-count="wc">{E(body_txt)}</textarea>'
+                      f'<div class="editor-bar"><span class="small muted" id="wc"></span><div class="actions">'
+                      f'<button class="btn btn-danger" name=action value=reject data-confirm="Reject this draft? Nothing will be sent.">'
+                      f'{ui.icon("x", 16)} Reject</button>'
+                      f'<button class="btn btn-success" name=action value=approve>{ui.icon("send", 16)} Approve &amp; send</button>'
+                      f'</div></div><p class="small muted" style="margin:10px 0 0">Sends in the prospect\'s business hours, '
+                      f'after a short delay, in the same email thread.</p></form>')
+        else:
+            editor = _action_detail(e, csrf_token(e), kind=kind, status=status, run_at=run_at, created_at=created_at,
+                                    done_at=done_at, lead_tz=lead_tz, now=now, reason=reason, subject=subject,
+                                    body_txt=body_txt, attempts=attempts, last_error=last_error, human_ok=human_ok)
+        body = (f'<a class="back" href="/approvals">{ui.icon("arrow-left", 15)} Approvals</a>{hot_banner}{flag_banner}'
+                f'<div class="grid-2"><div>{msg_html}<div style="height:16px"></div>{editor}</div><div>{who}{claude}</div></div>')
+        title = f"Approval #{action_id}" if status == "awaiting_approval" else f"{ui.action_title(kind)} #{action_id}"
+        return page(e, title=title, active="approvals", body=body)
+
+    @app.post("/approvals/{action_id}")
+    def approval_submit(action_id: int, action: str = Form(...), body: str = Form(""), csrf: str = Form(""),
+                        e: Engine = Depends(admin)):
+        check_csrf(e, csrf)
+        with e.db.session() as s:
+            a = s.get(ScheduledAction, action_id)
+            was_scheduled = bool(a and a.status == "pending")
+            lead_id = a.lead_id if a else None
+        if action == "cancel" and was_scheduled:
+            reject_action(e, action_id)
+            return back(f"/leads/{lead_id}", "Follow-up cancelled. Nothing will be sent.")
+        try:
+            if action == "approve":
+                approve_action(e, action_id, body)
+            else:
+                reject_action(e, action_id)
+        except ValueError as ex:
+            raise HTTPException(400, str(ex))
+        return back("/review", "Reply approved. It will go out in their business hours." if action == "approve"
+                    else "Draft rejected. Nothing was sent.")
+
+    # ----------------------------------------------------------- replies
+    @app.get("/replies", response_class=HTMLResponse)
+    def replies_page(intent: str | None = None, step: str | None = None, e: Engine = Depends(admin)):
+        now = e.now()
+        with e.db.session() as s:
+            all_counts = dict(s.execute(select(Reply.intent, func.count()).group_by(Reply.intent)).all())
+            stmt = select(Reply, Lead).join(Lead, Reply.lead_id == Lead.id, isouter=True)
+            if intent:
+                stmt = stmt.where(Reply.intent == intent)
+            rows = s.execute(stmt.order_by(desc(Reply.created_at)).limit(300)).all()
+            # the action each reply produced (draft, follow-up, ...), matched on the reply's email id
+            by_reply: dict[str, ScheduledAction] = {}
+            for a in s.scalars(select(ScheduledAction).order_by(ScheduledAction.id)):
+                if a.payload.get("reply_to_uuid"):
+                    by_reply[a.payload["reply_to_uuid"]] = a
+            items = []
+            for r, l in rows:
+                html_next, bucket = _reply_next(r, l, by_reply.get(r.email_id or ""), now, e.s.dry_run)
+                items.append((r, l, html_next, bucket))
+            buckets = {"you": 0, "scheduled": 0, "done": 0, "closed": 0}
+            for *_, b in items:
+                buckets[b] += 1
+            if step in buckets:
+                items = [x for x in items if x[3] == step]
+            table_rows = [[
+                (f'<a class="cell-person" href="/leads/{l.id}">{ui.avatar(l.full_name, l.email)}<div><b>{E(l.full_name or l.email)}</b>'
+                 f'<span>{E(l.company.name if l.company else l.email)}</span></div></a>' if l else "?"),
+                ui.intent_badge(r.intent, r.confidence),
+                (f'<div class="reply-msg"><div class="clip">"{E(r.text)}"</div>'
+                 + (f'<span class="small muted clip">{ui.icon("sparkles", 12)} {E((r.classification or {}).get("summary", ""))}</span>'
+                    if (r.classification or {}).get("summary") else "") + '</div>'),
+                nxt,
+                ui.ago(r.created_at, now),
+            ] for r, l, nxt, _ in items]
+        total = sum(all_counts.values())
+
+        def href(i: str | None = intent, st: str | None = step) -> str:
+            qs = "&".join(p for p in (f"intent={quote(i)}" if i else "", f"step={st}" if st else "") if p)
+            return "/replies" + ("?" + qs if qs else "")
+        steps = [("you", "Needs you", "amber", "alert"), ("scheduled", "Scheduled", "blue", "calendar"),
+                 ("done", "Done", "green", "check-circle"), ("closed", "Closed", "slate", "ban")]
+        summary = '<div class="step-bar">' + "".join(
+            f'<a class="step-pill t-{tone}{" on" if step == k else ""}" href="{E(href(intent, None if step == k else k))}">'
+            f'{ui.icon(ic, 15)}<span>{E(lbl)}</span><b>{buckets[k]}</b></a>' for k, lbl, tone, ic in steps) + '</div>'
+        filt = [("All", None, total)] + [(ui.INTENT.get(k or "", ((k or "Unclassified"),))[0], k, v)
+                                          for k, v in sorted(all_counts.items(), key=lambda kv: -kv[1]) if k]
+        filters = '<div class="filters">' + "".join(
+            f'<a class="filter{" on" if k == intent else ""}" href="{E(href(k, step))}">{E(label)} <b>{n}</b></a>'
+            for label, k, n in filt) + "</div>"
+        intro = ('<p class="sec-sub" style="margin:0 0 14px">Every reply from a prospect, what Claude understood, '
+                 'and what happens next. Click a card below to show only those.</p>')
+        body = intro + summary + filters + (
+            ui.table(["From", "Type", "Their message", "Next step", "When"], table_rows) if table_rows
+            else f'<div class="card">{ui.empty("No replies here", "Try another filter. Replies arrive from Instantly in real time.", "message")}</div>')
+        return page(e, title="Replies", active="replies", body=body)
+
+    # ----------------------------------------------------------- system
+    @app.get("/system", response_class=HTMLResponse)
+    def system(e: Engine = Depends(admin)):
+        sset = e.s
+        g = e.db.kv_get("last_guardrails") or {}
+        learnings = e.db.kv_get("copy_learnings", []) or []
+        breaker = e.db.kv_get("circuit_open")
+        icp = e.s.icp or {}
+        ap = icp.get("apollo", {})
+        with e.db.session() as s:
+            n_supp = s.scalar(select(func.count()).select_from(Suppression)) or 0
+            n_comp = s.scalar(select(func.count()).select_from(Company)) or 0
+
+        def onoff(v: bool, on: str, off: str, on_tone: str = "green", off_tone: str = "blue") -> str:
+            return ui.chip(on if v else off, on_tone if v else off_tone)
+
+        switches = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("shield", 16)} Safety switches</h3>'
+                    f'<dl class="kv"><dt>Sending</dt><dd>{onoff(not sset.dry_run, "Live: auto-push", "Dry run", "green", "blue")}</dd>'
+                    f'<dt>Auto-reply</dt><dd>{onoff(sset.auto_reply_enabled, "On", "Needs approval", "green", "blue")}</dd>'
+                    f'<dt>Data sources</dt><dd>{onoff(not sset.mock_mode, "Live APIs", "Mock data", "green", "amber")}</dd>'
+                    f'<dt>Circuit breaker</dt><dd>{ui.chip("OPEN: " + breaker.get("reason", ""), "red") if breaker else ui.chip("Closed (healthy)", "green")}</dd></dl>'
+                    f'<p class="small muted" style="margin:12px 0 0">Change these in <code>.env</code>, then restart the server.</p></div>')
+        schedule = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("clock", 16)} Schedule</h3>'
+                    f'<dl class="kv"><dt>Daily sourcing</dt><dd>{E(ui.clock12(sset.sourcing_time))} {E(ui.tz_label(sset.schedule_timezone))} daily <span class="muted small">({E(sset.schedule_timezone)})</span></dd>'
+                    f'<dt>Guardrails</dt><dd>{E(ui.clock12(sset.guardrails_time))} {E(ui.tz_label(sset.schedule_timezone))} daily</dd>'
+                    f'<dt>Emails go out</dt><dd>{E(ui.hours12(sset.business_hours))} in each prospect&#39;s own time <span class="muted small">(unknown: {E(sset.default_timezone)})</span></dd>'
+                    f'<dt>Lead buffer</dt><dd>{sset.daily_new_leads} uncontacted leads</dd>'
+                    f'<dt>Min ICP score</dt><dd>{sset.icp_min_score}/10</dd>'
+                    f'<dt>Last sourcing</dt><dd>{E(_ist_date(e.db.kv_get("last_run_sourcing")))}</dd></dl></div>')
+        gd = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("activity", 16)} Deliverability (last check)</h3>'
+              f'<dl class="kv"><dt>Window</dt><dd>{E(" to ".join(_ist_date(x) for x in str(g.get("window") or "-").split("..")))}</dd><dt>Sent</dt><dd>{E(str(g.get("sent", 0)))}</dd>'
+              f'<dt>Bounce rate</dt><dd>{(g.get("bounce_rate") or 0) * 100:.1f}% <span class="muted small">(max {sset.bounce_rate_max * 100:.1f}%)</span></dd>'
+              f'<dt>Unsubscribe rate</dt><dd>{(g.get("unsub_rate") or 0) * 100:.1f}% <span class="muted small">(max {sset.unsub_rate_max * 100:.1f}%)</span></dd>'
+              f'<dt>Reply rate</dt><dd>{(g.get("reply_rate") or 0) * 100:.1f}%</dd></dl>'
+              f'{"<p class=small muted style=margin:12px_0_0>" + E(g["note"]) + "</p>" if g.get("note") else ""}</div>')
+        u = e.brain.usage or {}
+        usage = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("sparkles", 16)} Claude (since restart)</h3>'
+                 f'<dl class="kv"><dt>Calls</dt><dd>{u.get("calls", 0)}</dd><dt>Input tokens</dt><dd>{u.get("input_tokens", 0):,}</dd>'
+                 f'<dt>Output tokens</dt><dd>{u.get("output_tokens", 0):,}</dd><dt>Cache reads</dt><dd>{u.get("cache_read_tokens", 0):,}</dd>'
+                 f'<dt>Models</dt><dd>{E(sset.model_fast)} · {E(sset.model_writer)}</dd></dl></div>')
+        orgf = ap.get("organization_filters", {})
+        titles = ap.get("person_filters", {}).get("person_titles", [])
+        target = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("target", 16)} Targeting</h3>'
+                  f'<dl class="kv"><dt>Offer</dt><dd>{E((sset.offer or {}).get("one_liner", "-"))}</dd>'
+                  f'<dt>Countries</dt><dd class="pill-list">{"".join(ui.chip(c, "indigo") for c in orgf.get("organization_locations", [])) or "-"}</dd>'
+                  f'<dt>Company size</dt><dd class="pill-list">{"".join(ui.chip(r.replace(",", "–"), "slate") for r in orgf.get("organization_num_employees_ranges", [])) or "-"}</dd>'
+                  f'<dt>Titles</dt><dd class="pill-list">{"".join(ui.chip(t, "violet") for t in titles) or "-"}</dd>'
+                  f'<dt>Excluded</dt><dd class="pill-list">{"".join(ui.chip(c, "red") for c in ap.get("exclude_countries", [])) or "-"}</dd>'
+                  f'<dt>Suppressed</dt><dd>{n_supp} emails/domains</dd><dt>Companies seen</dt><dd>{n_comp}</dd></dl>'
+                  f'<p class="small muted" style="margin:12px 0 0">Edit in <code>config/icp.yaml</code>.</p></div>')
+        learn = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("sparkles", 16)} Copy learnings</h3>'
+                 + ("<ul class=small style='margin:0;padding-left:18px'>" + "".join(f"<li>{E(x)}</li>" for x in learnings) + "</ul>"
+                    if learnings else "<p class='small muted' style='margin:0'>Claude writes new copy rules after enough sends "
+                                      f"(every {sset.learning_every_n_sends} sends).</p>") + "</div>")
+        tools = ('<div class="actions"><a class="btn btn-ghost" href="/linkedin-tasks.csv">' + ui.icon("download", 16)
+                 + ' LinkedIn tasks (CSV)</a><a class="btn btn-ghost" href="/report">' + ui.icon("activity", 16)
+                 + ' Stats report</a></div>'
+                 '<p class="small muted" style="margin:10px 0 0"><b>LinkedIn tasks</b>: a spreadsheet of people to connect with '
+                 'on LinkedIn by hand, with the note Claude wrote for each. <b>Stats report</b>: every number in plain words '
+                 '(developers can still get the <a href="/stats" target="_blank">raw JSON</a>).</p>')
+        body = (f'<div class="grid-2"><div style="display:grid;gap:16px">{switches}{target}{learn}</div>'
+                f'<div style="display:grid;gap:16px">{schedule}{gd}{usage}</div></div>'
+                + ui.section("Exports", tools))
+        return page(e, title="System", active="system", body=body)
+
+    @app.get("/linkedin-tasks.csv")
+    def linkedin_tasks(e: Engine = Depends(admin)):
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["name", "title", "company", "linkedin_url", "connection_note", "email_status"])
+        with e.db.session() as s:
+            for l in s.scalars(select(Lead).where(Lead.linkedin_note.is_not(None), Lead.status.in_(
+                    [LeadStatus.QUEUED, LeadStatus.READY]), Lead.linkedin_task_done.is_(False))).all():
+                w.writerow([l.full_name, l.title, l.company.name if l.company else "", l.linkedin_url,
+                            l.linkedin_note, l.status])
+        return Response(buf.getvalue(), media_type="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=linkedin-tasks.csv"})
+
+    return app
+
+
+# --------------------------------------------------------------------------- fragments
+_LEAD_SORTS = {"name", "company", "status", "fit", "angle", "followup", "updated", "added"}
+_SORT_MENU = [("updated:desc", "Recently updated"), ("updated:asc", "Least recently updated"),
+              ("added:desc", "Newest added"), ("added:asc", "Oldest added"),
+              ("fit:desc", "Fit score: high to low"), ("fit:asc", "Fit score: low to high"),
+              ("name:asc", "Name: A to Z"), ("name:desc", "Name: Z to A"),
+              ("company:asc", "Company: A to Z"), ("company:desc", "Company: Z to A"),
+              ("followup:asc", "Follow-up: soonest first"), ("followup:desc", "Follow-up: latest first"),
+              ("status:asc", "Status: A to Z"), ("status:desc", "Status: Z to A")]
+
+
+def _sort_leads(rows: list, key: str, direction: str, fu: dict) -> list:
+    """Sort in Python so blanks (no score, no follow-up) always sink to the bottom whichever way you sort."""
+    def val(l):
+        if key == "name":
+            return (l.full_name or l.email or "").lower()
+        if key == "company":
+            return (l.company.name if l.company and l.company.name else "").lower()
+        if key == "status":
+            return ui.STATUS.get(l.status, (l.status or "",))[0].lower()
+        if key == "fit":
+            return l.icp_score
+        if key == "angle":
+            return (l.angle or "") or None
+        if key == "followup":
+            return fu[l.id].run_at if l.id in fu else None
+        if key == "added":
+            return l.created_at
+        return l.updated_at
+    have = [l for l in rows if val(l) not in (None, "")]
+    blank = [l for l in rows if val(l) in (None, "")]
+    return sorted(have, key=val, reverse=direction == "desc") + blank
+
+
+def _followup_cell(a, lead_tz: str | None, now: datetime) -> str:
+    if not a:
+        return '<span class="muted">-</span>'
+    if a.status == "awaiting_approval":
+        return (f'<a class="fu-cell" href="/approvals/{a.id}">{ui.chip("Draft ready", "amber")}'
+                f'<span class="small muted">was due {E(ui.when(a.run_at, lead_tz))}</span></a>')
+    tone = "red" if a.run_at <= now else "blue"
+    return (f'<a class="fu-cell" href="/approvals/{a.id}"><b>{E(ui.when(a.run_at, lead_tz))}</b>'
+            f'{ui.chip(ui.countdown(a.run_at, now), tone)}</a>')
+
+
+def _person_cell(l: Lead) -> str:
+    return (f'<a class="cell-person" href="/leads/{l.id}">{ui.avatar(l.full_name, l.email)}'
+            f'<div><b>{E(l.full_name or l.email)}</b><span>{E(l.company.name if l.company else l.email)}</span></div></a>')
+
+
+def _reason_parts(reason: str) -> tuple[str, str]:
+    r = reason or ""
+    low = r.lower()
+    if low.startswith("out of office"):
+        return ui.chip("Out of office", "slate"), r[:1].upper() + r[1:]
+    if low.startswith("asked us to come back later"):
+        return ui.chip("Not now", "amber"), r.split(":", 1)[1].strip() if ":" in r else ""
+    return ui.chip("Follow-up", "blue"), r
+
+
+def _ist_date(day: str | None) -> str:
+    """Scheduler's 'last run' marker (a date in the schedule zone) -> 'Tue, 8 Dec 2026'."""
+    if not day:
+        return "never"
+    try:
+        d = datetime.fromisoformat(day)
+    except ValueError:
+        return day
+    return f"{d:%a}, {d.day} {d:%b %Y}"
+
+
+def _reply_next(r: Reply, l: Lead | None, a: ScheduledAction | None, now: datetime, dry_run: bool) -> tuple[str, str]:
+    """What happened after this reply, and what happens next. Returns (html, bucket: you|scheduled|done|closed)."""
+    def box(title: str, sub: str, tone: str, ic: str, href: str | None = None) -> str:
+        inner = (f'<span class="next-ic t-{tone}">{ui.icon(ic, 14)}</span><span><b>{E(title)}</b>'
+                 f'<small>{sub}</small></span>')
+        return f'<a class="next" href="{href}">{inner}</a>' if href else f'<div class="next">{inner}</div>'
+    tz = ui.VIEWER_TZ
+    if a:
+        link = f"/approvals/{a.id}"
+        hot = l is not None and l.status == LeadStatus.HANDED_OFF
+        if a.status == "awaiting_approval":
+            if hot:
+                return box("Your move: reply personally", "Claude suggested a reply · Review", "green", "flame", link), "you"
+            if a.kind == "reengage":
+                return box("Follow-up draft ready", "Written by Claude · approve to send", "amber", "check-circle", link), "you"
+            n = len(a.payload.get("flags") or [])
+            sub = f"Claude wrote it · {n} thing{'s' if n != 1 else ''} to check" if n else "Claude wrote it · approve to send"
+            return box("Draft waiting for your approval", E(sub), "amber", "check-circle", link), "you"
+        if a.status in ("pending", "running"):
+            d = E(ui.when(a.run_at, tz))
+            if a.kind == "reengage":
+                return box(f"Follow-up on {ui.when(a.run_at, tz)} IST",
+                           f"{E(ui.countdown(a.run_at, now))} · Claude writes it then", "blue", "calendar", link), "scheduled"
+            return box("Approved, sending soon", f"{d} IST · inside their business hours", "indigo", "send", link), "scheduled"
+        if a.status == "done":
+            sent = "Sent" + (" (test mode, not really sent)" if a.payload.get("dry_run") else "")
+            what = "Follow-up" if a.kind == "reengage" else "Reply"
+            return box(f"{what} sent", E(f"{sent} · {ui.when(a.done_at or a.run_at, ui.VIEWER_TZ)}"),
+                       "green", "check-circle", link), "done"
+        if a.status == "failed":
+            return box("Sending failed", "Open to see the error", "red", "alert", link), "you"
+        return box("Cancelled", E(a.last_error or "Rejected by you"), "slate", "ban", link), "closed"
+    if r.intent == "HARD_NO":
+        return box("Blocked for good", "Asked to stop · never emailed again", "red", "ban"), "closed"
+    if r.intent == "OTHER" or not r.intent:
+        return box("Needs you: read and decide", "Claude wasn't sure what they meant", "amber", "alert",
+                   f"/leads/{l.id}" if l else None), "you"
+    return box("No reply needed", "Handled automatically", "slate", "check"), "closed"
+
+
+_TONE_VAR_NAME = {"green": "green", "blue": "blue", "indigo": "indigo", "violet": "violet", "amber": "amber",
+                  "red": "red", "teal": "teal", "slate": "slate"}
+_INTENT_HELP = {
+    "HIGH_INTENT": "Wants to talk. Slack alert; you reply personally.",
+    "INFO_REQUEST": "Asked a question. Claude drafts an answer from your knowledge base.",
+    "NOT_NOW": "Asked you to come back later. A follow-up is scheduled for that date.",
+    "OUT_OF_OFFICE": "Auto-reply. A follow-up is scheduled for after they return.",
+    "REFERRAL": "Pointed you to someone else. You reach out to them yourself.",
+    "HARD_NO": "Asked to stop. Blocked and never emailed again.",
+    "OTHER": "Claude wasn't sure. You read it and decide.",
+}
+
+
+def _action_row(a: ScheduledAction, lead_tz: str | None, now: datetime) -> str:
+    """One scheduled action on the lead page: what, why, status and exact time."""
+    title, ic, desc = ui.ACTION_KIND.get(a.kind, (ui.action_title(a.kind), "clock", ""))
+    tone = ui.ACTION_STATUS.get(a.status, ("", "slate"))[1]
+    reason = a.payload.get("reason") or a.payload.get("note") or ""
+    if a.status in ("pending", "running"):
+        timing = (f'<span>{ui.icon("clock", 14)} <b>{E(ui.when(a.run_at, ui.VIEWER_TZ))}</b> {E(ui.tz_label(ui.VIEWER_TZ))}</span>'
+                  f'<span>Their time: {E(ui.when(a.run_at, lead_tz))} ({E(ui.tz_label(lead_tz))})</span>'
+                  f'<span>{ui.chip(ui.countdown(a.run_at, now), "blue")}</span>')
+    elif a.status == "awaiting_approval":
+        if a.kind == "reengage":  # drafted when it fell due, not when it was scheduled
+            timing = (f'<span>{ui.icon("clock", 14)} Was due <b>{E(ui.when(a.run_at, ui.VIEWER_TZ))}</b> {E(ui.tz_label(ui.VIEWER_TZ))}</span>'
+                      f'<span>Draft ready · sends only after you approve</span>')
+        else:
+            timing = f'<span>{ui.icon("clock", 14)} Drafted {ui.ago(a.created_at, now)} · sends only after you approve</span>'
+    else:
+        timing = f'<span>{ui.icon("clock", 14)} {E(ui.when(a.done_at or a.run_at, ui.VIEWER_TZ))} {E(ui.tz_label(ui.VIEWER_TZ))}</span>'
+    return (f'<a class="act" href="/approvals/{a.id}"><div class="act-ic t-{tone}">{ui.icon(ic, 18)}</div>'
+            f'<div class="act-main"><div class="act-title">{E(title)} {ui.action_badge(a.status)}</div>'
+            f'<div class="act-desc">{E(reason[:1].upper() + reason[1:] if reason else desc)}</div>'
+            f'<div class="act-when">{timing}</div></div>'
+            f'<span class="act-go">{ui.icon("arrow-right", 18)}</span></a>')
+
+
+def _action_detail(e, tok: str, *, kind: str, status: str, run_at, created_at, done_at, lead_tz, now,
+                   reason: str, subject: str, body_txt: str, attempts: int, last_error: str | None,
+                   human_ok: bool) -> str:
+    """Card for an action that is not waiting for approval: schedule, reason, what happens next."""
+    title, ic, desc = ui.ACTION_KIND.get(kind, (ui.action_title(kind), "clock", ""))
+    tone = ui.ACTION_STATUS.get(status, ("", "slate"))[1]
+    head = (f'<div style="display:flex;gap:12px;align-items:center;margin-bottom:14px">'
+            f'<div class="act-ic t-{tone}">{ui.icon(ic, 18)}</div><div style="flex:1;min-width:0">'
+            f'<h3 style="font-size:16px">{E(title)}</h3><div class="small muted">{E(desc)}</div></div>'
+            f'{ui.action_badge(status)}</div>')
+    if status in ("pending", "running"):
+        box = (f'<div class="field">When it runs</div><div class="when-box">'
+               f'<div><small>India time (IST)</small><b>{E(ui.when(run_at, ui.VIEWER_TZ))}</b><span>{E(ui.VIEWER_TZ)}</span></div>'
+               f'<div><small>Prospect&#39;s local time</small><b>{E(ui.when(run_at, lead_tz))}</b><span>{E(lead_tz or "UTC")}</span></div>'
+               f'<div><small>Countdown</small><b>{E(ui.countdown(run_at, now))}</b><span>Random minute inside their business hours</span></div></div>')
+    else:
+        box = (f'<div class="field">Finished</div><div class="when-box">'
+               f'<div><small>Planned for</small><b>{E(ui.when(run_at, ui.VIEWER_TZ))}</b><span>{E(ui.VIEWER_TZ)}</span></div>'
+               f'<div><small>Finished</small><b>{E(ui.when(done_at, ui.VIEWER_TZ) if done_at else "-")}</b><span>{E(ui.VIEWER_TZ)}</span></div>'
+               f'<div><small>Attempts</small><b>{attempts}</b><span>Retries up to 3 times</span></div></div>')
+    facts = (f'<dl class="kv" style="margin-top:18px">'
+             f'<dt>Why</dt><dd>{E(reason[:1].upper() + reason[1:]) if reason else "-"}</dd>'
+             f'<dt>Subject</dt><dd>{E(subject) or "<span class=muted>Same email thread</span>"}</dd>'
+             f'<dt>Created</dt><dd>{E(ui.when(created_at, ui.VIEWER_TZ))} {E(ui.tz_label(ui.VIEWER_TZ))} · {ui.rel(created_at, now)}</dd>'
+             f'<dt>Approval</dt><dd>{"Approved by you" if human_ok else ("Not needed (auto-reply is on)" if e.s.auto_reply_enabled else "Needed before anything is sent")}</dd>'
+             + (f'<dt>Last error</dt><dd style="color:var(--red)">{E(last_error)}</dd>' if last_error else "")
+             + '</dl>')
+    if body_txt:
+        draft = (f'<div class="field" style="margin-top:18px">Email that will be sent</div>'
+                 f'<div class="email"><div class="email-body">{ui.para(body_txt)}</div></div>')
+    elif kind == "reengage" and status in ("pending", "running"):
+        approve_step = ("It goes out on its own (auto-reply is on)." if e.s.auto_reply_enabled
+                        else "You get a Slack message and it appears under <b>Approvals</b>. Nothing is sent until you approve.")
+        draft = (f'<div class="field" style="margin-top:18px">What happens next</div><ol class="steps">'
+                 f'<li>On <b>{E(ui.when(run_at, ui.VIEWER_TZ))}</b> ({E(ui.tz_label(ui.VIEWER_TZ))}), Claude reads the whole email thread.</li>'
+                 f'<li>Claude writes a short, friendly follow-up that refers back to what they said.</li>'
+                 f'<li>{approve_step}</li>'
+                 f'<li>If they reply before then, or opt out, this follow-up is cancelled automatically.</li></ol>')
+    else:
+        draft = ""
+    cancel = (f'<form method=post style="margin-top:18px">{ui.csrf_input(tok)}'
+              f'<div class="editor-bar" style="margin-top:0"><span class="small muted">Changed your mind? Cancel it and nothing will be sent.</span>'
+              f'<button class="btn btn-danger" name=action value=cancel data-confirm="Cancel this scheduled follow-up? Nothing will be sent.">'
+              f'{ui.icon("x", 16)} Cancel follow-up</button></div></form>' if status == "pending" else "")
+    return f'<div class="card card-pad">{head}{box}{facts}{draft}{cancel}</div>'
+
+
+def _push_reject_forms(lead_id: int, tok: str, nxt: str = "/review") -> str:
+    hidden = ui.csrf_input(tok) + f'<input type=hidden name=next value="{E(nxt)}">'
+    return (f'<div class="actions">'
+            f'<form method=post action="/leads/{lead_id}/reject">{hidden}<button class="btn btn-danger" '
+            f'data-confirm="Reject this lead? It will never be contacted.">{ui.icon("x", 16)} Reject</button></form>'
+            f'<form method=post action="/leads/{lead_id}/push">{hidden}<button class="btn btn-primary" '
+            f'data-confirm="Push to the Instantly campaign? The 3-step sequence will start.">{ui.icon("send", 16)} Push to campaign</button></form>'
+            f'</div>')
+
+
+def _email_tabs(l: Lead, c: dict) -> str:
+    subj = E(c.get("subject_line", ""))
+
+    def mail(step: str, label: str, subject: str, extra: str = "") -> str:
+        text = c.get(step, "")
+        n = len((text or "").split())
+        return (f'<div class="email"><div class="email-meta"><div>To <b>{E(l.full_name or "")}</b> '
+                f'<span>&lt;{E(l.email)}&gt;</span></div><div>Subject <b>{subject}</b></div></div>'
+                f'<div class="email-body" id="m{l.id}{step}">{ui.para(text)}</div>'
+                f'<div class="email-foot"><span>{E(label)} · {n} words{extra}</span>'
+                f'<button type="button" class="btn btn-ghost btn-sm" data-copy="m{l.id}{step}">{ui.icon("copy", 14)} Copy</button></div></div>')
+
+    note = l.linkedin_note or c.get("linkedin_note") or ""
+    li = (f'<div class="email"><div class="email-meta"><div>LinkedIn connection note</div></div>'
+          f'<div class="email-body" id="m{l.id}li">{ui.para(note)}</div><div class="email-foot"><span>{len(note)}/280 characters · '
+          f'send by hand from LinkedIn</span><button type="button" class="btn btn-ghost btn-sm" data-copy="m{l.id}li">'
+          f'{ui.icon("copy", 14)} Copy</button></div></div>')
+    g = f"t{l.id}"
+    return (f'<div class="tabs">'
+            f'<input type="radio" name="{g}" id="{g}1" checked><input type="radio" name="{g}" id="{g}2">'
+            f'<input type="radio" name="{g}" id="{g}3"><input type="radio" name="{g}" id="{g}4">'
+            f'<div class="tab-bar"><label for="{g}1">Email 1</label><label for="{g}2">Follow-up · day 3</label>'
+            f'<label for="{g}3">Breakup · day 7</label><label for="{g}4">LinkedIn note</label></div>'
+            f'<article class="tab-panel">{mail("email_step_1", "First email", subj)}</article>'
+            f'<article class="tab-panel">{mail("email_step_2", "Follow-up, same thread", "Re: " + subj)}</article>'
+            f'<article class="tab-panel">{mail("email_step_3", "Breakup, same thread", "Re: " + subj)}</article>'
+            f'<article class="tab-panel">{li}</article></div>')
+
+
+def _lead_card(l: Lead, tok: str, now) -> str:
+    c = l.copy or {}
+    posts = (l.signals or {}).get("recent_posts") or []
+    comp = l.company
+    angle = ui.ANGLE.get(c.get("angle", ""), (c.get("angle") or "").replace("_", " "))
+    signal = (f'<div class="signal t-indigo">{ui.icon("linkedin", 16)}<div><b>Signal used:</b> {E(posts[0]["text"][:240])}</div></div>'
+              if posts and c.get("angle") == "linkedin_post" else "")
+    return (f'<div class="card lead">'
+            f'<div class="lead-head">{ui.avatar(l.full_name, l.email)}<div class="lead-who">'
+            f'<h3><a href="/leads/{l.id}" style="color:inherit">{E(l.full_name or l.email)}</a></h3>'
+            f'<div class="sub">{"<span>" + E(l.title) + "</span>" if l.title else ""}'
+            f'{"<span class=nowrap>" + ui.icon("building", 13) + " " + E(comp.name or comp.domain) + "</span>" if comp else ""}</div></div>'
+            f'<div class="actions" style="align-items:center">{ui.chip(angle, "indigo") if angle else ""}{ui.score_ring(l.icp_score)}</div></div>'
+            f'{"<div class=why><b>Why it fits:</b> " + E(l.icp_reasoning) + "</div>" if l.icp_reasoning else ""}'
+            f'{signal}{_email_tabs(l, c)}'
+            f'<div class="lead-foot"><span class="small muted">Added {ui.ago(l.created_at, now)}</span>'
+            f'{_push_reject_forms(l.id, tok)}</div></div>')
+
+
+def _approval_list(appr: list, now) -> str:
+    out = []
+    for a, l in appr:
+        if not l:
+            continue
+        hot = l.status == LeadStatus.HANDED_OFF
+        note = a.payload.get("note", "")
+        flags = a.payload.get("flags") or []
+        if hot:
+            badge = ui.intent_badge("HIGH_INTENT")
+        elif a.kind == "reengage":
+            badge = ui.chip("Follow-up", "indigo")
+        elif note.startswith("info request"):
+            badge = ui.intent_badge("INFO_REQUEST")
+        else:
+            badge = ui.chip(note[:40] or ui.action_title(a.kind), "blue")
+        warn = (f'<span class="chip t-amber" title="{E(" | ".join(flags))}">{ui.icon("alert", 12)} '
+                f'{len(flags)} thing{"s" if len(flags) != 1 else ""} to check</span>' if flags else "")
+        out.append(
+            f'<a class="row-item{" urgent" if hot else ""}" href="/approvals/{a.id}">{ui.avatar(l.full_name, l.email)}'
+            f'<div class="row-main"><div class="row-title">{E(l.full_name or l.email)} {badge}{warn}</div>'
+            f'<div class="row-sub">{E(l.email)}{" · " + E(l.company.name) if l.company and l.company.name else ""}</div></div>'
+            f'<div class="row-meta">{ui.ago(a.created_at, now)}<span class="btn btn-primary btn-sm">Review {ui.icon("arrow-right", 14)}</span></div></a>')
+    return "".join(out)
+
+
+def _todo(ic: str, tone: str, title: str, sub: str, href: str, btn: str) -> str:
+    return (f'<a class="todo" href="{href}"><span class="todo-ic t-{tone}">{ui.icon(ic, 20)}</span>'
+            f'<span class="todo-txt"><b>{E(title)}</b><small>{E(sub)}</small></span>'
+            f'<span class="btn btn-primary btn-sm">{E(btn)} {ui.icon("arrow-right", 14)}</span></a>')
+
+
+def _todo_for(a: ScheduledAction, l: Lead, now: datetime, quote: str = "") -> str:
+    """One thing waiting for a human, in plain words: who, what to do, and a peek at the message."""
+    name = l.full_name or l.email
+    co = l.company.name if l.company and l.company.name else ""
+    flags = a.payload.get("flags") or []
+    check = f" · {len(flags)} thing{'s' if len(flags) != 1 else ''} to check" if flags else ""
+    href = f"/approvals/{a.id}"
+    if l.status == LeadStatus.HANDED_OFF:
+        ic, tone, title, sub, btn = ("flame", "green", f"{name} wants to talk",
+                                     f"Hot lead{' from ' + co if co else ''} · reply to them personally, today", "Open")
+    elif a.kind == "reengage":
+        _, why = _reason_parts(a.payload.get("reason") or "")
+        ic, tone, title, sub, btn = ("calendar", "indigo", f"Follow-up for {name} is ready",
+                                     f"{co + ' · ' if co else ''}Claude wrote it on the date they asked{check}", "Review")
+        quote = quote or (a.payload.get("body") or "")
+    else:
+        ic, tone, title, sub, btn = ("message", "amber", f"Answer {name}'s question",
+                                     f"{co + ' · ' if co else ''}Claude drafted a reply{check}", "Review")
+    q = f'<span class="todo-q">"{E(quote.strip()[:260])}"</span>' if quote.strip() else ""
+    since = a.run_at if a.kind == "reengage" else a.created_at
+    meta = f'<span class="todo-meta">{"Was due" if a.kind == "reengage" else "Waiting since"} {ui.ago(since, now)} IST</span>'
+    return (f'<a class="todo" href="{href}"><span class="todo-ic t-{tone}">{ui.icon(ic, 20)}</span>'
+            f'<span class="todo-txt"><b>{E(title)}</b><small>{E(sub)}</small>{q}{meta}</span>'
+            f'<span class="btn btn-primary btn-sm">{E(btn)} {ui.icon("arrow-right", 14)}</span></a>')
+
+
+def _date_tile(dt: datetime, tone: str = "indigo") -> str:
+    local = dt.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(ui.VIEWER_TZ))
+    return f'<div class="dtile t-{tone}"><small>{local:%b}</small><b>{local.day}</b><span>{local:%a}</span></div>'
+
+
+def _sched_row(a: ScheduledAction, l: Lead, now: datetime, tag: str = "", done: bool = False) -> str:
+    """A scheduled (or finished) email as a calendar row: date tile, what and why, exact IST time."""
+    name = l.full_name or l.email
+    co = l.company.name if l.company and l.company.name else ""
+    if a.kind == "reengage":
+        chip, why = _reason_parts(a.payload.get("reason") or "")
+        title = "Follow-up email"
+    else:
+        chip, why = "", a.payload.get("note") or "Claude's answer to their message"
+        title = "Approved reply"
+    dt = (a.done_at or a.run_at) if done else a.run_at
+    local = ui.when(dt, ui.VIEWER_TZ)
+    day, clock = (local.split(" · ") + [""])[:2]
+    tone = {"done": "green", "failed": "red"}.get(a.status, "slate") if done else "indigo"
+    their = "" if done else f'<small>{E(ui.when(a.run_at, l.timezone).split(" · ")[-1])} their time ({E(ui.tz_label(l.timezone))})</small>'
+    count = "" if done else ui.chip(ui.countdown(a.run_at, now), "blue")
+    return (f'<a class="srow" href="/approvals/{a.id}">{_date_tile(dt, tone)}'
+            f'<div class="srow-main"><div class="srow-title">{E(title)} <span class="muted">·</span> {E(name)} {chip}</div>'
+            f'<div class="srow-sub">{E(co + " · " if co else "")}{E(why[:1].upper() + why[1:] if why else "")}</div></div>'
+            f'<div class="srow-when"><b>{E(clock)} IST</b><small>{E(day)}</small>{their}'
+            f'<span class="srow-tags">{count}{tag}</span></div></a>')
+
+
+def _num(label: str, n: int, tone: str, href: str) -> str:
+    return f'<a href="{href}"><b style="color:var(--{tone})">{n}</b><span>{E(label)}</span></a>'
+
+
+def _all_clear(title: str, text: str, ic: str = "check-circle") -> str:
+    return (f'<div class="card"><div class="done-all"><span class="todo-ic t-green">{ui.icon(ic, 20)}</span>'
+            f'<span class="todo-txt"><b>{E(title)}</b><small>{E(text)}</small></span></div></div>')
+
+
+def _reply_list(replies: list, now) -> str:
+    return "".join(
+        f'<a class="row-item" href="/leads/{l.id}">{ui.avatar(l.full_name, l.email)}'
+        f'<div class="row-main"><div class="row-title">{E(l.full_name or l.email)} {ui.intent_badge(r.intent, r.confidence)}</div>'
+        f'<div class="row-quote">{E(r.text)}</div></div><div class="row-meta">{ui.ago(r.created_at, now)}</div></a>'
+        if l else "" for r, l in replies)
+
+
+_PIPE_ORDER = ["READY", "QUEUED", "REPLIED", "HANDED_OFF", "INFO_REPLY_PENDING", "INFO_REPLIED", "NOT_NOW", "OOO",
+               "REFERRAL", "DISCARDED_LOW_ICP", "REJECTED", "COPY_FAILED", "DO_NOT_CONTACT", "BOUNCED", "NEW"]
+_TONE_VAR = {"green": "--green", "blue": "--blue", "indigo": "--indigo", "violet": "--violet", "amber": "--amber",
+             "red": "--red", "teal": "--teal", "slate": "--slate"}
+
+
+def _pipeline(counts: dict) -> str:
+    total = sum(counts.values())
+    if not total:
+        return f'<div class="card">{ui.empty("No leads yet", "Run sourcing to fill the pipeline.", "users")}</div>'
+    rows = []
+    for st in _PIPE_ORDER + [k for k in counts if k not in _PIPE_ORDER]:
+        n = counts.get(st, 0)
+        if not n:
+            continue
+        label, tone, tip = ui.STATUS.get(st, (st, "slate", ""))
+        pct = n / total * 100
+        rows.append(f'<a href="/leads?status={st}" class="row-item" title="{E(tip)}" style="padding:10px 18px">'
+                    f'<div style="width:140px;flex:none;font-size:13px;font-weight:500">{E(label)}</div>'
+                    f'<div style="flex:1;height:8px;border-radius:99px;background:var(--line-2);overflow:hidden">'
+                    f'<div style="width:{pct:.1f}%;height:100%;border-radius:99px;background:var({_TONE_VAR[tone]})"></div></div>'
+                    f'<div style="width:48px;text-align:right;font-weight:600;font-size:13px">{n}</div></a>')
+    return f'<div class="card list">{"".join(rows)}</div>'
+
+
+def _audit_detail(d: dict | None) -> str:
+    if not d:
+        return ""
+    keep = {k: v for k, v in d.items() if v not in (None, "", [], {}) and k not in ("lead_id",)}
+    if not keep:
+        return ""
+    txt = " · ".join(f"{k.replace('_', ' ')}: {v}" for k, v in list(keep.items())[:4])
+    return f'<div class="muted">{E(txt[:220])}</div>'
