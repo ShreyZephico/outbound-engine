@@ -1281,7 +1281,7 @@ def _lead_card(l: Lead, tok: str, now: datetime, tz: ZoneInfo) -> str:
             f'{"<div class=why><b>Why it fits:</b> " + E(l.icp_reasoning) + "</div>" if l.icp_reasoning else ""}'
             f'{signal}{_email_tabs(l, c)}'
             f'<div class="lead-foot"><span class="small muted">Added {ui.ago(l.created_at, now)}</span>'
-            f'{_push_reject_forms(l.id, tok, '/review', tz, now)}</div></div>')
+            f'{_push_reject_forms(l.id, tok, "/review", tz, now)}</div></div>')
 
 
 def _todo(ic: str, tone: str, title: str, sub: str, href: str, btn: str) -> str:
