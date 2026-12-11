@@ -75,6 +75,13 @@ class Settings:
     instantly_campaign_id: str = ""
     instantly_body_format: str = "html"
     instantly_blocklist_path: str = "/block-lists-entries"
+    # zoho mail (alternative to instantly)
+    zoho_dc: str = "in"
+    zoho_client_id: str = ""
+    zoho_client_secret: str = ""
+    zoho_refresh_token: str = ""
+    zoho_from_email: str = ""
+    zoho_test_to: str = ""
     # linkedin
     linkedin_provider: str = "none"
     apify_token: str = ""
@@ -155,6 +162,12 @@ def load_settings(env_file: str | Path | None = None, **overrides: Any) -> Setti
         instantly_campaign_id=_str("INSTANTLY_CAMPAIGN_ID"),
         instantly_body_format=_str("INSTANTLY_BODY_FORMAT", "html"),
         instantly_blocklist_path=_str("INSTANTLY_BLOCKLIST_PATH", "/block-lists-entries"),
+        zoho_dc=_str("ZOHO_DC", "in"),
+        zoho_client_id=_str("ZOHO_CLIENT_ID"),
+        zoho_client_secret=_str("ZOHO_CLIENT_SECRET"),
+        zoho_refresh_token=_str("ZOHO_REFRESH_TOKEN"),
+        zoho_from_email=_str("ZOHO_FROM_EMAIL"),
+        zoho_test_to=_str("ZOHO_TEST_TO"),
         linkedin_provider=_str("LINKEDIN_PROVIDER", "none").lower(),
         apify_token=_str("APIFY_TOKEN"),
         apify_profile_actor=_str("APIFY_PROFILE_ACTOR"),

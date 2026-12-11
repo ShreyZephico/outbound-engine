@@ -129,3 +129,40 @@ def test_apify_normalizes_various_shapes():
     out = s.fetch("https://linkedin.com/in/x")
     assert out["headline"] == "VP Growth" and out["about"] == "I build teams"
     assert out["recent_posts"][0]["text"] == "Hiring 3 SDRs"
+
+
+def test_zoho_send_and_inbox():
+    from outbound.clients.zoho import ZohoMailClient
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        p = req.url.path
+        if p == "/oauth/v2/token":
+            return httpx.Response(200, json={"access_token": "AT", "expires_in": 3600})
+        assert req.headers["authorization"] == "Zoho-oauthtoken AT"
+        if p == "/api/accounts":
+            return httpx.Response(200, json={"data": [{"accountId": 111, "primaryEmailAddress": "me@x.com"}]})
+        if p == "/api/accounts/111/folders":
+            return httpx.Response(200, json={"data": [{"folderId": 5, "folderType": "Inbox"}, {"folderId": 6, "folderType": "Sent"}]})
+        if p == "/api/accounts/111/messages" and req.method == "POST":
+            return httpx.Response(200, json={"data": {"messageId": "m1"}})
+        if p == "/api/accounts/111/messages/view":
+            assert req.url.params["folderId"] == "5"
+            return httpx.Response(200, json={"data": [{"messageId": 9, "folderId": 5, "fromAddress": "Ann@Acme.com",
+                                                        "subject": "Re: hi", "receivedTime": "1700000000000"}]})
+        if p == "/api/accounts/111/folders/5/messages/9/content":
+            return httpx.Response(200, json={"data": {"content": "<p>Sounds good</p><p>On Mon, Bob wrote:</p><p>old</p>"}})
+        return httpx.Response(500)
+
+    calls, t = recorder(handler)
+    z = ZohoMailClient(client_id="c", client_secret="s", refresh_token="r", from_email="me@x.com", transport=t)
+    r = z.send(to="you@y.com", subject="Hello", text="Line one\n\nLine two")
+    assert r["message_id"] == "m1"
+    send = next(c for c in calls if c.method == "POST" and c.url.path.endswith("/messages"))
+    body = json.loads(send.content)
+    assert body["fromAddress"] == "me@x.com" and body["toAddress"] == "you@y.com" and body["mailFormat"] == "html"
+    inbox = z.list_inbox()
+    assert inbox[0]["from"] == "ann@acme.com" and inbox[0]["id"] == "9"
+    assert z.get_text("5", "9") == "Sounds good"
+    assert sum(1 for c in calls if c.url.path == "/oauth/v2/token") == 1  # token cached

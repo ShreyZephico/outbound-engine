@@ -125,6 +125,31 @@ def cmd_doctor(a):
     return 0 if ok else 1
 
 
+def cmd_zoho_test(a):
+    """Send one test email through Zoho Mail to ZOHO_TEST_TO (your own inbox) and show the latest inbox."""
+    s = load_settings()
+    missing = [k for k, v in {"ZOHO_CLIENT_ID": s.zoho_client_id, "ZOHO_CLIENT_SECRET": s.zoho_client_secret,
+                              "ZOHO_REFRESH_TOKEN": s.zoho_refresh_token, "ZOHO_FROM_EMAIL": s.zoho_from_email,
+                              "ZOHO_TEST_TO": s.zoho_test_to}.items() if not v]
+    if missing:
+        print("missing in .env:", ", ".join(missing))
+        return 1
+    from .clients.zoho import ZohoMailClient
+    z = ZohoMailClient(client_id=s.zoho_client_id, client_secret=s.zoho_client_secret,
+                       refresh_token=s.zoho_refresh_token, from_email=s.zoho_from_email, dc=s.zoho_dc)
+    print(f"connected: Zoho account {z.account_id}, inbox folder {z.inbox_id}")
+    if a.send:
+        r = z.send(to=s.zoho_test_to, subject="Outbound Engine test email",
+                   text="This is a test email sent through the Zoho Mail API.\n\nIf you can read this, sending works.")
+        print("test email sent, message id:", r["message_id"] or "(none returned)")
+    else:
+        print("(dry check only - add --send to actually send the test email)")
+    rows = [[m["from"], m["subject"][:50]] for m in z.list_inbox(limit=5)]
+    print("\nlatest 5 inbox messages:")
+    _print_table(rows, ["from", "subject"])
+    return 0
+
+
 def cmd_source(a):
     from .loops.sourcing import run_sourcing
     eng = _engine()
@@ -304,6 +329,10 @@ def main(argv: list[str] | None = None) -> int:
     d = sub.add_parser("doctor", help="check config, API keys, campaign settings")
     d.add_argument("--slack", action="store_true", help="also send a Slack test message")
     d.set_defaults(fn=cmd_doctor)
+    x = sub.add_parser("zoho-test", help="check the Zoho Mail connection (add --send to email ZOHO_TEST_TO)")
+    x.add_argument("--send", action="store_true")
+    x.set_defaults(fn=cmd_zoho_test)
+
     x = sub.add_parser("source", help="run Loop A+B once (source, score, write, push)")
     x.add_argument("--limit", type=int, help="override how many new leads to create")
     x.set_defaults(fn=cmd_source)
