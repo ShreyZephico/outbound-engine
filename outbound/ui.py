@@ -828,6 +828,13 @@ a.next:hover b{color:var(--brand)}
 .send-opt b{display:block} .send-opt small{display:block;color:var(--muted);font-size:12.5px;margin-top:2px}
 .send-when{margin-top:12px;width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;background:var(--panel);color:var(--text)}
 .send-when:disabled{opacity:.45}
+.toasts{position:fixed;right:18px;bottom:18px;z-index:200;display:flex;flex-direction:column;gap:10px;max-width:min(380px,calc(100vw - 36px))}
+.toast{display:flex;gap:12px;align-items:flex-start;padding:12px 14px;border-radius:14px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-left:5px solid #4f46e5;box-shadow:0 10px 30px rgba(0,0,0,.18);text-decoration:none;cursor:pointer;animation:toast-in .25s ease-out}
+.toast:hover{transform:translateY(-1px)}
+.toast.t-green{border-left-color:#16a34a}.toast.t-red{border-left-color:#dc2626}.toast.t-blue{border-left-color:#4f46e5}
+.toast b{display:block;font-size:13.5px}.toast span{display:block;font-size:12.5px;color:var(--muted);margin-top:2px}
+.toast-x{margin-left:auto;border:0;background:none;color:var(--muted);font-size:18px;line-height:1;cursor:pointer;padding:0 2px}
+@keyframes toast-in{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 .convo{padding:14px}
 .msg{border:1px solid var(--line);border-radius:12px;margin-bottom:8px;background:var(--panel);overflow:hidden}
 .msg-out{border-left:4px solid var(--brand,#5b3df5)} .msg-in{border-left:4px solid #16a34a;background:var(--panel-2)}
@@ -882,4 +889,29 @@ document.querySelectorAll('textarea[data-count]').forEach(function(t){var o=docu
     try{localStorage.setItem('theme',t)}catch(x){}
     if(t==='auto'){delete root.dataset.theme}else{root.dataset.theme=t}paint()});
   paint()})();
+
+(function(){
+  var K='ntf_last',box=document.createElement('div');box.className='toasts';box.setAttribute('aria-live','polite');
+  document.body.appendChild(box);
+  function show(n){
+    var a=document.createElement('a');a.className='toast t-'+n.tone;a.href=n.url;
+    var d=document.createElement('div');var b=document.createElement('b');b.textContent=n.title;
+    var s=document.createElement('span');s.textContent=n.text;d.appendChild(b);d.appendChild(s);
+    var x=document.createElement('button');x.className='toast-x';x.type='button';x.textContent='×';x.setAttribute('aria-label','Dismiss');
+    x.onclick=function(ev){ev.preventDefault();ev.stopPropagation();a.remove()};
+    a.appendChild(d);a.appendChild(x);box.appendChild(a);
+    setTimeout(function(){a.remove()},n.tone==='red'?30000:15000);
+    while(box.children.length>4)box.firstChild.remove();
+  }
+  function poll(){
+    if(document.hidden)return;
+    var last=sessionStorage.getItem(K);
+    fetch('/api/notifications?after='+(last===null?-1:last),{credentials:'same-origin',cache:'no-store'})
+      .then(function(r){return r.ok?r.json():null}).then(function(j){
+        if(!j)return;sessionStorage.setItem(K,j.latest);
+        j.items.forEach(function(n){if(location.pathname!==n.url||n.kind!=='sent')show(n)});
+      }).catch(function(){});
+  }
+  poll();setInterval(poll,10000);document.addEventListener('visibilitychange',poll);
+})();
 """

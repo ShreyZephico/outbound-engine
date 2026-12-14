@@ -261,3 +261,21 @@ def test_write_an_email_from_the_lead_page(eng):
         after = c.get(f"/leads/{lid}", auth=AUTH).text
         assert "meet.google.com/x" in after and "You" in after
     assert eng.mail.sent[-1]["to"] == email
+
+
+def test_popup_notifications_for_new_events(eng):
+    run_sourcing(eng, limit=1)
+    with eng.db.session() as s:
+        lead = s.scalars(select(Lead).where(Lead.status == LeadStatus.QUEUED)).first()
+        lid, email = lead.id, lead.email
+    with client(eng) as c:
+        assert c.get("/api/notifications").status_code in (401, 403, 303)          # needs the login
+        base = c.get("/api/notifications?after=-1", auth=AUTH).json()
+        assert base["items"] == []                                                   # a fresh tab starts quietly
+        inbound(eng, email, "Yes please send the meeting link")
+        got = c.get(f"/api/notifications?after={base['latest']}", auth=AUTH).json()
+        assert got["latest"] > base["latest"]
+        reply = [i for i in got["items"] if i["kind"] == "reply"]
+        assert reply and reply[0]["url"] == f"/leads/{lid}"                          # click opens that lead
+        assert c.get(f"/api/notifications?after={got['latest']}", auth=AUTH).json()["items"] == []
+        assert "/api/notifications" in c.get("/leads", auth=AUTH).text               # the page polls it

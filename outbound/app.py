@@ -633,6 +633,25 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         )
         return page(e, title="Follow-ups", active="followups", body=body, msg=msg, tone=tone)
 
+    @app.get("/api/notifications")
+    def notifications(after: int = -1, e: Engine = Depends(admin)):
+        """New things worth a pop-up (replies, emails sent, problems). after=-1 just returns the newest id, so a fresh
+        tab starts quietly. Only the page's own script calls this; it needs the login cookie like every other page."""
+        with e.db.session() as s:
+            latest = s.scalar(select(func.max(AuditLog.id))) or 0
+            if after < 0:
+                return {"latest": latest, "items": []}
+            rows = s.execute(select(AuditLog, Lead).outerjoin(Lead, Lead.id == AuditLog.lead_id)
+                             .where(AuditLog.id > after, AuditLog.event.in_(list(_TOASTS)))
+                             .order_by(AuditLog.id).limit(10)).all()
+            items = []
+            for a, lead in rows:
+                who = (lead.full_name or lead.email) if lead else "a lead"
+                title, text, tone, kind = _TOASTS[a.event](who, a.detail or {})
+                url = f"/leads/{a.lead_id}" if a.lead_id else "/system"
+                items.append({"id": a.id, "title": title, "text": text, "tone": tone, "kind": kind, "url": url})
+        return {"latest": latest, "items": items}
+
     @app.get("/leads/{lead_id}", response_class=HTMLResponse)
     def lead_detail(lead_id: int, msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
         tok = csrf_token(e)
@@ -1470,3 +1489,19 @@ def _audit_detail(d: dict | None) -> str:
                 pass
         parts.append(f"{k.replace('_', ' ').capitalize()}: {v}")
     return f'<div class="muted small">{E(" · ".join(parts[:4])[:220])}</div>' if parts else ""
+
+
+def _toast_reply(who: str, d: dict) -> tuple[str, str, str, str]:
+    label = ui.INTENT.get(d.get("intent") or "", ((d.get("intent") or "Reply").replace("_", " ").title(), "slate"))[0]
+    tone = "red" if d.get("intent") == "HARD_NO" else "green"
+    return f"New reply from {who}", f"{label}. Click to read it.", tone, "reply"
+
+
+_TOASTS = {
+    "reply_classified": _toast_reply,
+    "email_sent": lambda who, d: (f"Email {d.get('step', '')} sent", f"Sent to {who}. Click to open the lead.", "blue", "sent"),
+    "manual_email_sent": lambda who, d: ("Your email was sent", f"Sent to {who}.", "blue", "sent"),
+    "reply_sent": lambda who, d: ("Reply sent", f"Reply sent to {who}.", "blue", "sent"),
+    "process_error": lambda who, d: ("Something needs a look", f"A problem came up with {who}. Click for details.", "red", "error"),
+    "copy_failed": lambda who, d: ("Email writing failed", f"Could not write the emails for {who}.", "red", "error"),
+}
