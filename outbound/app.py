@@ -1499,6 +1499,7 @@ def _toast_reply(who: str, d: dict) -> tuple[str, str, str, str]:
 
 _TOASTS = {
     "reply_classified": _toast_reply,
+    "reply_received": lambda who, d: (f"New reply from {who}", "They replied in a conversation you own. Click to read it.", "green", "reply"),
     "email_sent": lambda who, d: (f"Email {d.get('step', '')} sent", f"Sent to {who}. Click to open the lead.", "blue", "sent"),
     "manual_email_sent": lambda who, d: ("Your email was sent", f"Sent to {who}.", "blue", "sent"),
     "reply_sent": lambda who, d: ("Reply sent", f"Reply sent to {who}.", "blue", "sent"),

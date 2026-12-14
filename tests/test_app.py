@@ -279,3 +279,17 @@ def test_popup_notifications_for_new_events(eng):
         assert reply and reply[0]["url"] == f"/leads/{lid}"                          # click opens that lead
         assert c.get(f"/api/notifications?after={got['latest']}", auth=AUTH).json()["items"] == []
         assert "/api/notifications" in c.get("/leads", auth=AUTH).text               # the page polls it
+
+
+def test_popup_for_reply_in_a_conversation_you_own(eng):
+    run_sourcing(eng, limit=1)
+    with eng.db.session() as s:
+        lead = s.scalars(select(Lead).where(Lead.status == LeadStatus.QUEUED)).first()
+        lid, email = lead.id, lead.email
+        lead.status = LeadStatus.HANDED_OFF
+        lead.auto_reply_locked = True
+    with client(eng) as c:
+        base = c.get("/api/notifications?after=-1", auth=AUTH).json()["latest"]
+        inbound(eng, email, "Great, see you Monday")
+        items = c.get(f"/api/notifications?after={base}", auth=AUTH).json()["items"]
+        assert [i["url"] for i in items if i["kind"] == "reply"] == [f"/leads/{lid}"]

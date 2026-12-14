@@ -145,6 +145,7 @@ def handle_reply(eng: Engine, r: dict[str, Any]) -> str:
     if cancelled:
         eng.db.audit("actions_cancelled", lead_id, count=cancelled)
     if locked:
+        eng.db.audit("reply_received", lead_id, note="human-owned thread")
         eng.notify.send(f"New message from {name} <{email}> in a human-owned thread:\n> {r['text'][:500]}")
         return "locked"
 
