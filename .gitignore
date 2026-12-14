@@ -8,3 +8,4 @@ linkedin-tasks.csv
 .vscode/
 *.pyc
 *.db
+exports/
