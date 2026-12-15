@@ -408,3 +408,39 @@ def test_score_at_minimum_passes_and_writes(eng):
         assert "score below" not in r.text
         confirm(c, r.text)
     assert wait_ready(eng, "ok7@ok-demo.com") == LeadStatus.READY
+
+
+def test_progress_bar_tracks_every_imported_lead(eng, monkeypatch):
+    from outbound.brain.schemas import ScoreResult
+    scores = {"p1@prog-demo.com": 8, "p2@prog-demo.com": 3}
+    monkeypatch.setattr(eng.brain, "score", lambda ctx: ScoreResult(
+        icp_score=scores[ctx["lead"]["email"]] if "lead" in ctx and "email" in ctx["lead"] else 8, reasoning="r", best_hook=None))
+    rows = [
+        "p1@prog-demo.com,Pia,,CEO,Prog One,prog-demo.com,,", "p2@prog-demo.com,Pol,,CEO,Prog Two,prog2-demo.com,,",
+        "p3@prog-demo.com,Pam,,CEO,Prog Three,prog3-demo.com,2,",  # low score from file: finished at once
+    ]
+    with client(eng) as c:
+        r = upload(c, "p.csv", (HEAD + chr(10).join(rows) + chr(10)).encode())
+        done = confirm(c, r.text)
+        assert 'id="prog"' in done.text and "Progress" in done.text and "Low fit: no emails written" in done.text
+        token = re.search(r'data-token="([^"]+)"', done.text).group(1)
+        wait_ready(eng, "p1@prog-demo.com")
+        wait_ready(eng, "p2@prog-demo.com")
+        import time
+        for _ in range(50):
+            d = c.get(f"/leads/import/progress.json?token={token}", auth=AUTH).json()
+            if d["finished"]:
+                break
+            time.sleep(0.1)
+        assert d["finished"] and d["percent"] == 100 and d["total"] == 3 and d["done"] == 3
+        states = {i["email"]: i["state"] for i in d["items"]}
+        assert states["p3@prog-demo.com"] == "low" and states["p1@prog-demo.com"] in ("ready", "low")
+        assert c.get("/leads/import/progress.json?token=nope", auth=AUTH).status_code == 404
+        assert c.get(f"/leads/import/progress.json?token={token}").status_code in (303, 401)
+
+
+def test_progress_percent_math(eng):
+    p = {"token": "t", "items": [{"state": "ready"}, {"state": "working"}, {"state": "waiting"}, {"state": "low"}]}
+    v = leads_io.progress_view(p)
+    assert (v["done"], v["total"], v["percent"], v["finished"]) == (2, 4, 50, False)
+    assert leads_io.progress_view({"token": "t", "items": []})["percent"] == 100

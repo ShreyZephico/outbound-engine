@@ -740,10 +740,18 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         e.db.kv_set("import_last", {"created": len(new_ids), "failed": len(failed), "file": pend.get("file")})
         e.db.audit("leads_imported", None, file=pend.get("file"), created=len(new_ids), failed=len(failed), claude_pending=len(need_ai))
         ai_started = bool(need_ai)
+        prog = leads_io.progress_init(e, token, new_ids)
         if ai_started:
-            threading.Thread(target=leads_io.run_ai_for, args=(e, need_ai), daemon=True, name="import-ai").start()
+            threading.Thread(target=leads_io.run_ai_for, args=(e, need_ai, token), daemon=True, name="import-ai").start()
         return page(e, title="Import finished", active="leads",
-                    body=leads_io.done_page(len(new_ids), failed, ai_started, len(need_ai), token))
+                    body=leads_io.done_page(len(new_ids), failed, ai_started, len(need_ai), token, prog))
+
+    @app.get("/leads/import/progress.json")
+    def import_progress(token: str = "", e: Engine = Depends(admin)):
+        prog = e.db.kv_get("import_progress") or {}
+        if not prog or prog.get("token") != token:
+            raise HTTPException(404, "no such import")
+        return leads_io.progress_view(prog)
 
     @app.get("/leads/import/failed/{token}.csv")
     def import_failed(token: str, e: Engine = Depends(admin)):

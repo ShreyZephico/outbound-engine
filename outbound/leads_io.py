@@ -522,16 +522,62 @@ def complete_lead(eng: Engine, lead_id: int) -> str:
     return "ready"
 
 
-def run_ai_for(eng: Engine, lead_ids: list[int]) -> dict[str, int]:
-    """Claude completes every imported lead that has gaps (score, emails, LinkedIn note); one failure never stops the rest."""
+_STATE_OF_STATUS = {LeadStatus.NEW: "waiting", LeadStatus.READY: "ready", LeadStatus.DISCARDED_LOW_ICP: "low",
+                    LeadStatus.COPY_FAILED: "copy_failed"}
+_FINISHED = ("ready", "low", "copy_failed", "error")
+
+
+def progress_init(eng: Engine, token: str, lead_ids: list[int]) -> dict[str, Any]:
+    """Start the live progress record shown on the Import finished page (one item per imported lead)."""
+    items = []
+    with eng.db.session() as s:
+        for lid in lead_ids:
+            l = s.get(Lead, lid)
+            items.append({"id": lid, "name": l.full_name or l.email, "email": l.email,
+                          "state": _STATE_OF_STATUS.get(l.status, "ready"), "score": l.icp_score})
+    prog = {"token": token, "items": items}
+    eng.db.kv_set("import_progress", prog)
+    return prog
+
+
+def progress_view(prog: dict[str, Any]) -> dict[str, Any]:
+    items = prog.get("items", [])
+    done = sum(1 for i in items if i["state"] in _FINISHED)
+    total = len(items)
+    return {"token": prog.get("token"), "total": total, "done": done, "percent": int(round(100 * done / total)) if total else 100,
+            "finished": done == total, "items": items}
+
+
+def _set_state(eng: Engine, token: str | None, lid: int, state: str) -> None:
+    if not token:
+        return
+    prog = eng.db.kv_get("import_progress") or {}
+    if prog.get("token") != token:
+        return
+    for i in prog.get("items", []):
+        if i["id"] == lid:
+            i["state"] = state
+            if state in _FINISHED:
+                with eng.db.session() as s:
+                    i["score"] = s.get(Lead, lid).icp_score
+    eng.db.kv_set("import_progress", prog)
+
+
+def run_ai_for(eng: Engine, lead_ids: list[int], token: str | None = None) -> dict[str, int]:
+    """Claude completes every imported lead that has gaps (score, emails, LinkedIn note); one failure never stops the rest.
+    With a token, each lead's state is written to the live progress record."""
     stats = {"ready": 0, "discarded": 0, "copy_failed": 0, "errors": 0}
     for lid in lead_ids:
+        _set_state(eng, token, lid, "working")
         try:
-            stats[complete_lead(eng, lid)] += 1
+            out = complete_lead(eng, lid)
+            stats[out] += 1
+            _set_state(eng, token, lid, {"ready": "ready", "discarded": "low", "copy_failed": "copy_failed"}[out])
         except Exception as e:
             stats["errors"] += 1
             log.exception("import AI processing of lead %s failed", lid)
             eng.db.audit("process_error", lid, error=str(e))
+            _set_state(eng, token, lid, "error")
     eng.db.audit("import_finished", None, **stats)
     return stats
 
@@ -724,16 +770,46 @@ def report_page(tok: str, token: str, filename: str, results: list[dict[str, Any
     return (f'<div class="imp"><p class="sec-sub">File: <b>{E(filename)}</b></p>{kpis}{notes}{confirm}{why_html}{fail_html}{ok_html}</div>')
 
 
-def done_page(created: int, failed_rows: list[dict[str, Any]], ai_started: bool, need_ai: int, token: str) -> str:
+_STATE_LABEL = {"waiting": "Waiting for Claude", "working": "Claude is working…", "ready": "Ready to review",
+                "low": "Low fit: no emails written", "copy_failed": "Copy check failed", "error": "Error: not finished"}
+
+
+def _progress_card(prog: dict[str, Any]) -> str:
+    v = progress_view(prog)
+    rows = "".join(
+        f'<li class="pl st-{E(i["state"])}"><span class="pdot"></span><a href="/leads/{i["id"]}"><b>{E(i["name"])}</b>'
+        f'<small>{E(i["email"])}</small></a><span class="pst">{E(_STATE_LABEL.get(i["state"], i["state"]))}</span></li>'
+        for i in v["items"])
+    labels = E(__import__("json").dumps(_STATE_LABEL))
+    return (f'<div class="card imp-prog" id="prog" data-token="{E(v["token"])}" data-labels="{labels}">'
+            f'<div class="prog-head"><h3>Progress</h3><b id="prog-pct">{v["percent"]}%</b></div>'
+            f'<div class="pbar"><i id="prog-fill" style="width:{v["percent"]}%"></i></div>'
+            f'<p class="muted small" id="prog-sum">{v["done"]} of {v["total"]} leads finished'
+            f'{"" if not v["finished"] else ". All done."}</p>'
+            f'<ul class="plist" id="prog-list">{rows}</ul></div>'
+            '<script>(function(){var c=document.getElementById("prog");if(!c)return;var L=JSON.parse(c.dataset.labels),T=c.dataset.token,'
+            'F=["ready","low","copy_failed","error"],stop=false;'
+            'function draw(d){document.getElementById("prog-pct").textContent=d.percent+"%";document.getElementById("prog-fill").style.width=d.percent+"%";'
+            'document.getElementById("prog-sum").textContent=d.done+" of "+d.total+" leads finished"+(d.finished?". All done.":"");'
+            'var ul=document.getElementById("prog-list");ul.textContent="";d.items.forEach(function(i){var li=document.createElement("li");'
+            'li.className="pl st-"+i.state;var dot=document.createElement("span");dot.className="pdot";var a=document.createElement("a");a.href="/leads/"+i.id;'
+            'var b=document.createElement("b");b.textContent=i.name;var s=document.createElement("small");s.textContent=i.email;a.appendChild(b);a.appendChild(s);'
+            'var st=document.createElement("span");st.className="pst";st.textContent=(L[i.state]||i.state)+(F.indexOf(i.state)>-1&&i.score!=null&&i.state!="error"?" · "+i.score+"/10":"");'
+            'li.appendChild(dot);li.appendChild(a);li.appendChild(st);ul.appendChild(li)});if(d.finished)stop=true}'
+            'function poll(){if(stop)return;fetch("/leads/import/progress.json?token="+encodeURIComponent(T),{credentials:"same-origin"})'
+            '.then(function(r){return r.ok?r.json():null}).then(function(d){if(d)draw(d)}).catch(function(){})}'
+            'poll();setInterval(poll,1500)})();</script>')
+
+
+def done_page(created: int, failed_rows: list[dict[str, Any]], ai_started: bool, need_ai: int, token: str,
+              prog: dict[str, Any] | None = None) -> str:
     fail = ""
     if failed_rows:
         fail = (f'<div class="banner t-red">{ui.icon("alert")}<div><b>{len(failed_rows)} row(s) were not imported.</b> '
                 f'<a href="/leads/import/failed/{E(token)}.csv">Download them with the reason</a>.</div></div>')
-    ai = ""
-    if need_ai:
-        ai = (f'<div class="banner t-blue">{ui.icon("search")}<div><b>Claude is working on {need_ai} lead(s) in the background.</b> '
-              f'You get a notification when it is done.</div></div>' if ai_started else
-              f'<div class="banner t-red">{ui.icon("alert")}<div>{need_ai} lead(s) still wait for Claude (status New).</div></div>')
+    ai = _progress_card(prog) if prog and prog.get("items") else ""
+    if need_ai and not ai_started:
+        ai += f'<div class="banner t-red">{ui.icon("alert")}<div>{need_ai} lead(s) still wait for Claude (status New).</div></div>'
     return (f'<div class="imp"><div class="card"><div class="done-all"><span class="todo-ic t-green">{ui.icon("check-circle", 20)}</span>'
             f'<span class="todo-txt"><b>{created} lead(s) imported</b><small>They are in your Leads list.</small></span></div>'
             f'<div class="actions"><a class="btn btn-primary" href="/leads">Open leads</a>'
