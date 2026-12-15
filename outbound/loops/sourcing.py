@@ -231,9 +231,9 @@ def process_lead(eng: Engine, lead_id: int, push: bool = True) -> str:
     return "pushed"
 
 
-def push_lead(eng: Engine, lead_id: int, send_at=None) -> int:
+def push_lead(eng: Engine, lead_id: int, send_at=None, cc: list[str] | None = None) -> int:
     """Start the email sequence for a READY lead. Email 1 goes out at `send_at` if given, else in business hours."""
-    return queue_lead(eng, lead_id, send_at)
+    return queue_lead(eng, lead_id, send_at, cc)
 
 
 MAX_MANUAL_FETCH = 50

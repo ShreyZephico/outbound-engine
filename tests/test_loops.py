@@ -546,3 +546,18 @@ def test_hand_written_email_keeps_its_own_signature_and_plus_addresses_route_rep
     with eng.db.session() as s:
         got = s.scalars(select(Message).where(Message.direction == "in")).all()
         assert len(got) == 1 and got[0].lead_id == lead(eng, b).id           # went to the lead we emailed last
+
+
+def test_cc_on_every_email_of_the_sequence(eng):
+    run_sourcing(eng, limit=1, push=False)
+    with eng.db.session() as s:
+        lid = s.scalars(select(Lead).where(Lead.status == LeadStatus.READY)).first().id
+        email = s.get(Lead, lid).email
+    push_lead(eng, lid, None, ["boss@acme.example", "ops@acme.example"])
+    for _ in range(8):
+        eng.clock[0] += timedelta(days=2)
+        run_due_actions(eng)
+    mine = [m for m in eng.mail.sent if m["to"] == email]
+    assert len(mine) == 3 and all(m["cc"] == "boss@acme.example, ops@acme.example" for m in mine)
+    with eng.db.session() as s:
+        assert {m.cc for m in s.scalars(select(Message).where(Message.lead_id == lid, Message.direction == "out"))} == {"boss@acme.example, ops@acme.example"}

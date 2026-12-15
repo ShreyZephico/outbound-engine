@@ -29,6 +29,7 @@ from .engine import Engine, build_engine
 from .loops.replies import approve_action, ingest_event, process_event, reject_action, send_manual_email
 from .loops.sending import SEQ, daily_cap, sent_today, unsub_email_from_token
 from .loops.sourcing import MAX_MANUAL_FETCH, manual_fetch, push_lead
+from .textutil import parse_cc
 
 log = logging.getLogger("outbound.app")
 security = HTTPBasic(auto_error=False)
@@ -736,9 +737,15 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
 
     @app.post("/leads/{lead_id}/push")
     def push(lead_id: int, csrf: str = Form(""), next: str = Form(""), when: str = Form("asap"), send_at: str = Form(""),
-             e: Engine = Depends(admin)):
+             cc: str = Form(""), e: Engine = Depends(admin)):
         check_csrf(e, csrf)
         dest = safe_next(next)
+        with e.db.session() as s:
+            lead_email = (s.get(Lead, lead_id).email if s.get(Lead, lead_id) else "")
+        try:
+            cc_list = parse_cc(cc, exclude=(lead_email,))
+        except ValueError as ex:
+            return back(dest, str(ex), "red")
         chosen = None
         if when == "at":
             try:
@@ -753,7 +760,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         if not e.s.mock_mode and not (e.s.zoho_refresh_token and e.s.zoho_from_email):
             return back(dest, "Can't start emailing yet: connect Zoho Mail in .env first (see README).", "red")
         try:
-            aid = push_lead(e, lead_id, chosen)
+            aid = push_lead(e, lead_id, chosen, cc_list)
         except Exception as ex:  # surface API/state errors to the user instead of a 500
             log.exception("push failed")
             return back(dest, f"Push failed: {ex}", "red")
@@ -1333,6 +1340,9 @@ def _send_dialog(lead_id: int, hidden: str, tz: ZoneInfo, now: datetime) -> str:
             f'<label class="send-opt"><input type=radio name=when value=at> '
             f'<span><b>Pick a date and time</b><small>India time (IST). It is sent exactly then, even outside their working hours.</small></span></label>'
             f'<input type="datetime-local" name="send_at" class="send-when" value="{start}" min="{start}" disabled>'
+            f'<label class="compose-lbl" style="margin-top:16px">CC <span class="muted">(optional, added to all 3 emails; '
+            f'separate several addresses with commas)</span></label>'
+            f'<input name=cc class="msg-subject" placeholder="name@company.com, other@company.com" autocomplete="off">'
             f'<div class="actions" style="justify-content:flex-end;margin-top:16px">'
             f'<button type=button class="btn btn-ghost" data-close>Cancel</button>'
             f'<button class="btn btn-primary">{ui.icon("send", 16)} Schedule</button></div></form></dialog>')

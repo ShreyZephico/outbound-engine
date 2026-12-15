@@ -117,7 +117,7 @@ def record_message(eng: Engine, lead_id: int, direction: str, subject: str | Non
 
 
 # ------------------------------------------------------------------ queueing
-def queue_lead(eng: Engine, lead_id: int, send_at=None) -> int:
+def queue_lead(eng: Engine, lead_id: int, send_at=None, cc: list[str] | None = None) -> int:
     """Put a READY lead into the sequence. Email 1 goes out at `send_at` (naive UTC, chosen by a person) or,
     when none is given, right now if it is inside the prospect's working hours, else when their day starts."""
     with eng.db.session() as s:
@@ -127,14 +127,15 @@ def queue_lead(eng: Engine, lead_id: int, send_at=None) -> int:
         tz = lead_tz(lead.timezone, eng.s.default_timezone)
         run_at = send_at or schedule_reply(eng.now(), tz, (0, 0), eng.s.business_hours, eng.rng)  # now, or when their day starts
         a = ScheduledAction(created_at=eng.now(), kind=SEQ, lead_id=lead.id, run_at=run_at, status="pending",
-                            payload={"step": 1, "exact": True} if send_at else {"step": 1})
+                            payload={"step": 1, **({"exact": True} if send_at else {}), **({"cc": cc} if cc else {})})
         s.add(a)
         lead.status = LeadStatus.QUEUED
         lead.pushed_at = eng.now()
         s.flush()
         aid, who = a.id, f"{lead.full_name or lead.email} <{lead.email}>"
     eng.db.audit("queued", lead_id, first_email_at=run_at.isoformat(), chosen_by_user=bool(send_at))
-    _say(eng, f"{_mode(eng)}:calendar: Sequence started for {who}. Email 1 goes out {when_text(eng, run_at)}.")
+    _say(eng, f"{_mode(eng)}:calendar: Sequence started for {who}. Email 1 goes out {when_text(eng, run_at)}."
+              f"{' CC on every email: ' + ', '.join(cc) + '.' if cc else ''}")
     return aid
 
 
@@ -175,6 +176,7 @@ def run_sequence_action(eng: Engine, aid: int) -> str:
         lead = s.get(Lead, a.lead_id)
         payload = dict(a.payload)
         step = int(payload.get("step", 1))
+        cc = list(payload.get("cc") or [])
         email, lead_id, tzname, status = lead.email, lead.id, lead.timezone, lead.status
         copy = dict(lead.copy or {})
         suppressed = s.scalar(select(func.count()).select_from(Suppression).where(
@@ -213,10 +215,12 @@ def run_sequence_action(eng: Engine, aid: int) -> str:
             log.info("[DRY RUN] would send email %d to %s: %s", step, email, subject)
             pid = None
         elif step == 1:
-            pid = eng.mail.send(to=email, subject=subject, text=body)["message_id"]
+            pid = eng.mail.send(to=email, subject=subject, text=body, cc=", ".join(cc) or None)["message_id"]
         else:
-            pid = eng.mail.reply(reply_to=last_out, to=email, subject=subject, text=body)["message_id"]
-        record_message(eng, lead_id, "out", subject, body, pid, step=step, dry_run=eng.s.dry_run)
+            pid = eng.mail.reply(reply_to=last_out, to=email, subject=subject, text=body,
+                                 cc=", ".join(cc) or None)["message_id"]
+        record_message(eng, lead_id, "out", subject, body, pid, step=step, dry_run=eng.s.dry_run,
+                       cc=", ".join(cc) or None)
         if not eng.s.dry_run and not eng.db.kv_get("first_send_date"):
             eng.db.kv_set("first_send_date", eng.now().date().isoformat())
         with eng.db.session() as s:
@@ -229,7 +233,7 @@ def run_sequence_action(eng: Engine, aid: int) -> str:
                 gap = eng.s.sequence_delays_days[step - 1]
                 due = schedule_on_date(add_business_days(eng.now().date(), gap), tz, eng.s.business_hours, eng.rng)
                 s.add(ScheduledAction(created_at=eng.now(), kind=SEQ, lead_id=lead_id, run_at=due, status="pending",
-                                      payload={"step": step + 1}))
+                                      payload={"step": step + 1, **({"cc": cc} if cc else {})}))
         _end(eng, aid, "done", payload={**payload, "dry_run": eng.s.dry_run, "provider_id": pid})
         eng.db.audit("email_sent", lead_id, step=step, dry_run=eng.s.dry_run)
         nxt = (f"Email {step + 1} is scheduled for {when_text(eng, due)}." if due
