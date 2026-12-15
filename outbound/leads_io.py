@@ -508,6 +508,30 @@ def run_ai_for(eng: Engine, lead_ids: list[int]) -> dict[str, int]:
     return stats
 
 
+# ------------------------------------------------------------------ delete
+def delete_leads(eng: Engine, ids: list[int]) -> dict[str, Any]:
+    """Permanently delete leads with their messages, replies, scheduled emails and history. Companies are kept.
+    One audit line records who was removed (email addresses, status, how many emails had gone out)."""
+    from .db import AuditLog, Message, Reply, ScheduledAction
+    removed: list[dict[str, Any]] = []
+    with eng.db.session() as s:
+        for lid in dict.fromkeys(int(i) for i in ids):
+            lead = s.get(Lead, lid)
+            if lead is None:
+                continue
+            sent = s.query(Message).filter(Message.lead_id == lid, Message.direction == "out").count()
+            removed.append({"email": lead.email, "status": lead.status, "emails_sent": sent})
+            for model in (Message, Reply, ScheduledAction):
+                for row in s.scalars(select(model).where(model.lead_id == lid)).all():
+                    s.delete(row)
+            for row in s.scalars(select(AuditLog).where(AuditLog.lead_id == lid)).all():
+                s.delete(row)
+            s.delete(lead)
+    if removed:
+        eng.db.audit("leads_deleted", None, count=len(removed), leads=removed[:50])
+    return {"deleted": len(removed), "removed": removed}
+
+
 # ------------------------------------------------------------------ reports and files
 def new_token() -> str:
     return secrets.token_urlsafe(9)

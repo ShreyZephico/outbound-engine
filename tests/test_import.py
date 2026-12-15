@@ -308,3 +308,48 @@ def test_score_from_file_skips_our_icp_scoring(eng, monkeypatch):
     with eng.db.session() as s:
         l = s.scalar(select(Lead).where(Lead.email == "sc@score-demo.com"))
         assert l.icp_score == 9 and "from your file" in l.icp_reasoning and l.copy["email_step_1"]
+
+
+def test_delete_single_and_bulk_with_dialog(eng):
+    from outbound.db import AuditLog, Message, ScheduledAction
+    from outbound.loops.sourcing import run_sourcing
+    run_sourcing(eng, limit=2)  # mock leads, emailed (QUEUED) with messages and scheduled emails
+    with eng.db.session() as s:
+        ids = list(s.scalars(select(Lead.id).order_by(Lead.id)))
+        assert len(ids) >= 2
+        company_count = s.query(Company).count()
+    with client(eng) as c:
+        page = c.get(f"/leads/{ids[0]}", auth=AUTH).text
+        assert "Delete this lead?" in page and "This cannot be undone" in page and "active sequence" in page
+        lst = c.get("/leads", auth=AUTH).text
+        assert 'name=ids value="%d"' % ids[0] in lst and "Delete the selected leads?" in lst
+        tk = re.search(r"name=csrf value='([0-9a-f]+)'", page).group(1)
+        assert c.post("/leads/delete", auth=AUTH, data={"ids": ids[0], "csrf": "bad"}).status_code == 403
+        none = c.post("/leads/delete", auth=AUTH, data={"csrf": tk}, follow_redirects=False)
+        assert "Select%20at%20least%20one" in none.headers["location"]
+        r = c.post("/leads/delete", auth=AUTH, data={"ids": ids[0], "csrf": tk, "next": f"/leads/{ids[0]}"}, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"].startswith("/leads?")  # not back to the deleted page
+        assert c.get(f"/leads/{ids[0]}", auth=AUTH).status_code == 404
+        r = c.post("/leads/delete", auth=AUTH, data={"ids": ids[1:], "csrf": tk}, follow_redirects=False)
+        assert "deleted%20permanently" in r.headers["location"]
+        again = c.post("/leads/delete", auth=AUTH, data={"ids": ids[0], "csrf": tk}, follow_redirects=False)
+        assert "already%20gone" in again.headers["location"]
+    with eng.db.session() as s:
+        assert s.query(Lead).count() == 0
+        for m in (Message, ScheduledAction):
+            assert s.query(m).filter(m.lead_id.in_(ids)).count() == 0
+        assert s.query(AuditLog).filter(AuditLog.lead_id.in_(ids)).count() == 0
+        assert s.query(Company).count() == company_count  # companies stay
+        assert s.scalar(select(AuditLog).where(AuditLog.event == "leads_deleted")) is not None
+
+
+def test_viewer_cannot_delete(eng):
+    from outbound.app import viewer_password
+    with eng.db.session() as s:
+        s.add(Lead(email="keep@keep.com", first_name="Keep", status=LeadStatus.READY))
+        lid = s.scalar(select(Lead.id))
+    with client(eng) as c:
+        r = c.post("/leads/delete", auth=("viewer", viewer_password(eng)), data={"ids": lid, "csrf": "x"})
+        assert r.status_code in (401, 403)
+    with eng.db.session() as s:
+        assert s.query(Lead).count() == 1

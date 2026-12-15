@@ -855,6 +855,15 @@ a.next:hover b{color:var(--brand)}
 .imp .card h3{margin:0 0 10px;font-size:16px}
 .imp .card .actions{margin-top:14px}
 .imp .card form .send-opt{margin-bottom:12px}
+.danger-zone{border:1px solid var(--red-ink);border-radius:14px;padding:16px 18px;margin-top:16px;background:var(--red-bg)}
+.danger-zone b{display:block;margin-bottom:4px}.danger-zone p{margin:0 0 12px;font-size:12.5px;color:var(--text-2)}
+.del-dlg h3{color:var(--red-ink);display:flex;gap:10px;align-items:center}
+.del-dlg ul{margin:10px 0 14px;padding-left:18px;font-size:13px;color:var(--text-2)}
+.del-dlg .del-who{margin:12px 0;padding:10px 12px;border-radius:10px;background:var(--panel-2);border:1px solid var(--line);font-size:13px;max-height:140px;overflow:auto}
+.btn-danger-solid{background:#dc2626;color:#fff;border-color:#dc2626}.btn-danger-solid:hover{background:#b91c1c}
+.bulk-bar{display:none;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 16px;margin-bottom:12px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.bulk-bar.on{display:flex}
+td .pick,th .pick{width:16px;height:16px;cursor:pointer}
 .kpis{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:16px}
 .kpi{flex:1;min-width:140px;padding:14px 18px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
 .kpi b{display:block;font-size:26px;line-height:1.1}
@@ -892,6 +901,11 @@ document.addEventListener('click',function(e){var o=e.target.closest('[data-open
   if(e.target.closest('[data-close]')){var dl=e.target.closest('dialog');if(dl)dl.close()}
   else if(e.target.tagName==='DIALOG'){e.target.close()}});
 document.addEventListener('change',function(e){if(e.target.name==='when'){var f=e.target.form,t=f.querySelector('.send-when');t.disabled=e.target.value!=='at';if(!t.disabled)t.focus()}});
+function bulkSync(f){var ps=f.querySelectorAll('input.pick[name=ids]'),n=0,all=f.querySelector('input.pick-all');
+  ps.forEach(function(p){if(p.checked)n++});var b=f.querySelector('.bulk-bar');if(b)b.classList.toggle('on',n>0);
+  f.querySelectorAll('[data-picked]').forEach(function(x){x.textContent=n});if(all)all.checked=n>0&&n===ps.length}
+document.addEventListener('change',function(e){var t=e.target;if(!t.classList||!t.classList.contains('pick'))return;var f=t.form;if(!f)return;
+  if(t.classList.contains('pick-all'))f.querySelectorAll('input.pick[name=ids]').forEach(function(p){p.checked=t.checked});bulkSync(f)});
 document.addEventListener('submit',function(e){var m=e.submitter&&e.submitter.dataset.confirm;if(m&&!confirm(m)){e.preventDefault()}});
 document.addEventListener('click',function(e){var b=e.target.closest('[data-copy]');if(!b)return;
   var el=document.getElementById(b.dataset.copy);if(!el)return;navigator.clipboard.writeText(el.innerText||el.value).then(function(){

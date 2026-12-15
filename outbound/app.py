@@ -526,7 +526,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
 
     # ----------------------------------------------------------- leads
     @app.get("/leads", response_class=HTMLResponse)
-    def leads(status: str | None = None, q: str | None = None, sort: str = "updated", dir: str = "desc",
+    def leads(request: Request, status: str | None = None, q: str | None = None, sort: str = "updated", dir: str = "desc",
               msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
         now = e.now()
         sort = sort if sort in _LEAD_SORTS else "updated"
@@ -534,6 +534,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         counts = e.db.status_counts()
         total = sum(counts.values())
         tok_fetch = csrf_token(e)
+        cur_url = "/leads" + (("?" + request.url.query) if request.url.query else "")
         with e.db.session() as s:
             stmt = select(Lead).outerjoin(Company, Lead.company_id == Company.id)
             if status:
@@ -552,6 +553,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                 fu.setdefault(a.lead_id, a)
             rows = _sort_leads(rows, sort, dir, fu)
             table_rows = [[
+                f'<input type=checkbox class="pick" name=ids value="{l.id}" aria-label="Select {E(l.email)}">',
                 f'<a class="cell-person" href="/leads/{l.id}">{ui.avatar(l.full_name, l.email)}'
                 f'<div><b>{E(l.full_name or l.email)}</b><span>{E(l.email)}</span></div></a>',
                 f'{E(l.title or "-")}<div class="small muted">{E(l.company.name if l.company else "")}</div>',
@@ -590,9 +592,18 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                 f'{sort_form}</div>')
         cols = [("Lead", "name"), ("Role / company", "company"), ("Status", "status"), ("Fit", "fit"),
                 ("Angle", "angle"), ("Follow-up", "followup"), ("Updated", "updated")]
-        heads = [ui.sort_head(lbl, key, sort, dir, lambda k, d: href(status, k, d)) for lbl, key in cols]
-        body = filters + head + (ui.table([c[0] for c in cols], table_rows, head_html=heads)
-                                 if table_rows else f'<div class="card">{ui.empty("No leads here", "Try another filter or search.", "users")}</div>')
+        heads = ['<input type=checkbox class="pick pick-all" aria-label="Select all">'] + \
+                [ui.sort_head(lbl, key, sort, dir, lambda k, d: href(status, k, d)) for lbl, key in cols]
+        bulk = (f'<form method=post action="/leads/delete" id="bulk">{ui.csrf_input(tok_fetch)}'
+                f'<input type=hidden name=next value="{E(cur_url)}">'
+                f'<div class="bulk-bar"><b><span data-picked>0</span> selected</b>'
+                f'<button type=button class="btn btn-danger" data-open="bulk-del">{ui.icon("x", 16)} Delete selected</button></div>'
+                + (ui.table([""] + [c[0] for c in cols], table_rows, head_html=heads)
+                   if table_rows else f'<div class="card">{ui.empty("No leads here", "Try another filter or search.", "users")}</div>')
+                + _delete_dialog("bulk-del", "Delete the selected leads?",
+                                 '<p class="muted small"><b><span data-picked>0</span> lead(s)</b> will be removed for good.</p>', True)
+                + '</form>')
+        body = filters + head + bulk
         return page(e, title="Leads", active="leads", body=body, msg=msg, tone=tone)
 
     # ----------------------------------------------------------- follow-ups
@@ -751,6 +762,20 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         e.db.audit("leads_exported", None, format=format, status=status or "all")
         return _download(content, ctype, fname)
 
+    @app.post("/leads/delete")
+    def delete_leads_route(ids: list[int] = Form(default=[]), csrf: str = Form(""), next: str = Form(""),
+                           e: Engine = Depends(admin)):
+        check_csrf(e, csrf)
+        if not ids:
+            return back(safe_next(next, "/leads"), "Select at least one lead to delete.", "red")
+        out = leads_io.delete_leads(e, ids)
+        n = out["deleted"]
+        dest = safe_next(next, "/leads")
+        if dest.startswith("/leads/") and dest.split("?")[0].rstrip("/").split("/")[-1].isdigit():
+            dest = "/leads"  # the lead page no longer exists
+        return back(dest, f"{n} lead(s) deleted permanently." if n else "Nothing was deleted: the lead was already gone.",
+                    "green" if n else "red")
+
     @app.get("/leads/{lead_id}", response_class=HTMLResponse)
     def lead_detail(lead_id: int, msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
         tok = csrf_token(e)
@@ -825,9 +850,11 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         else:
             seq = ""
         main = seq + acts_html + convo
+        n_out = sum(1 for m in thread if m.direction == "out") if thread else 0
+        danger = _delete_card(l, tok, n_out, len(reps))
         body = (f'<a class="back" href="/leads">{ui.icon("arrow-left", 15)} All leads</a>{header}'
                 f'<div class="grid-2" style="margin-top:20px"><div>{main}</div>'
-                f'<div>{details}{why}{timeline}</div></div>')
+                f'<div>{details}{why}{timeline}{danger}</div></div>')
         return page(e, title=l.full_name or "Lead", active="leads", body=body, msg=msg, tone=tone)
 
     @app.post("/leads/{lead_id}/push")
@@ -1382,6 +1409,33 @@ def _action_detail(e, tok: str, *, kind: str, status: str, run_at, created_at, d
               f'<button class="btn btn-danger" name=action value=cancel data-confirm="Cancel this scheduled follow-up? Nothing will be sent.">'
               f'{ui.icon("x", 16)} Cancel follow-up</button></div></form>' if status == "pending" else "")
     return f'<div class="card card-pad">{head}{box}{facts}{draft}{cancel}</div>'
+
+
+def _delete_dialog(dlg_id: str, title: str, who_html: str, bulk: bool, action_attrs: str = "") -> str:
+    """The pop-up that asks before anything is deleted. The red button is the only thing that submits."""
+    return (f'<dialog class="send-dlg del-dlg" id="{dlg_id}"><h3>{ui.icon("alert", 20)} {E(title)}</h3>{who_html}'
+            f'<p class="small"><b>This cannot be undone.</b> Deleted for good:</p>'
+            f'<ul><li>the lead, with its score and the 3 written emails</li>'
+            f'<li>all emails sent and replies received</li><li>scheduled emails (the sequence stops)</li>'
+            f'<li>its history</li></ul>'
+            f'<p class="muted small">The company is kept. If Apollo finds the same person later, the lead can come back. '
+            f'Opt-outs stay on the do-not-contact list.</p>'
+            f'<div class="actions" style="justify-content:flex-end;margin-top:10px">'
+            f'<button type=button class="btn btn-ghost" data-close>Cancel, keep it</button>'
+            f'<button class="btn btn-danger-solid" {action_attrs}>{ui.icon("x", 16)} Yes, delete permanently</button></div></dialog>')
+
+
+def _delete_card(l: Lead, tok: str, sent: int, replies: int) -> str:
+    who = (f'<div class="del-who"><b>{E(l.full_name or l.email)}</b><br>{E(l.email)}<br>'
+           f'<span class="muted">{sent} email(s) sent · {replies} reply(ies)</span></div>')
+    warn = ""
+    if l.status == LeadStatus.QUEUED:
+        warn = '<p class="small" style="color:var(--red-ink)"><b>This lead is in an active sequence. Deleting stops the emails.</b></p>'
+    return (f'<div class="danger-zone"><b>Delete this lead</b><p>Removes the lead and everything about it from the app.</p>'
+            f'<form method=post action="/leads/delete">{ui.csrf_input(tok)}<input type=hidden name=ids value="{l.id}">'
+            f'<input type=hidden name=next value="/leads">'
+            f'<button type=button class="btn btn-danger" data-open="del-{l.id}">{ui.icon("x", 16)} Delete lead</button>'
+            + _delete_dialog(f"del-{l.id}", "Delete this lead?", who + warn, False) + '</form></div>')
 
 
 def _fetch_panel(e: Engine, tok: str, now: datetime) -> str:
