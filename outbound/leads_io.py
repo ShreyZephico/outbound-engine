@@ -456,20 +456,23 @@ def complete_lead(eng: Engine, lead_id: int) -> str:
         had_score = lead.icp_score is not None
         context = build_context(lead, lead.company)
     need_copy = not all(given.get(k) for k in COPY_KEYS) or not given.get("linkedin_note")
-    score = eng.brain.score(context)  # also gives the best hook for the emails
+    # A score from the file is used as it is: our ICP scoring is skipped (no Claude call). Without one, Claude scores it.
+    score = None if had_score else eng.brain.score(context)
+    hook = score.best_hook if score else None
     copy, errs = None, []
     if need_copy:
         learnings = eng.db.kv_get("copy_learnings", []) or []
-        copy = eng.brain.write_copy(context, score.best_hook, learnings)
+        copy = eng.brain.write_copy(context, hook, learnings)
         copy, errs = check_copy(copy, context, eng.s.copy_rules, eng.s.offer)
         if errs:
-            copy = eng.brain.write_copy(context, score.best_hook, learnings, feedback=errs)
+            copy = eng.brain.write_copy(context, hook, learnings, feedback=errs)
             copy, errs = check_copy(copy, context, eng.s.copy_rules, eng.s.offer)
     with eng.db.session() as s:
         lead = s.get(Lead, lead_id)
-        if not had_score:
-            lead.icp_score = score.icp_score
-        lead.icp_reasoning = score.reasoning if not had_score else "Fit score entered by you. " + (score.reasoning or "")
+        if score is not None:
+            lead.icp_score, lead.icp_reasoning = score.icp_score, score.reasoning
+        else:
+            lead.icp_reasoning = "Fit score taken from your file (not scored again)."
         if copy is not None:
             all_emails = all(given.get(k) for k in ("email_1", "email_2", "email_3"))
             c = copy.model_dump()

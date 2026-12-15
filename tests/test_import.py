@@ -296,3 +296,15 @@ def test_row_limit(eng):
         assert "limit" in str(e)
     else:
         raise AssertionError("expected limit error")
+
+
+def test_score_from_file_skips_our_icp_scoring(eng, monkeypatch):
+    csv = HEAD + "sc@score-demo.com,Sia,,CEO,Score Demo,score-demo.com,9," + chr(10)
+    with client(eng) as c:
+        monkeypatch.setattr(eng.brain, "score", lambda ctx: (_ for _ in ()).throw(AssertionError("scoring must not run")))
+        r = upload(c, "s.csv", csv.encode())
+        confirm(c, r.text)
+        assert wait_ready(eng, "sc@score-demo.com") == LeadStatus.READY
+    with eng.db.session() as s:
+        l = s.scalar(select(Lead).where(Lead.email == "sc@score-demo.com"))
+        assert l.icp_score == 9 and "from your file" in l.icp_reasoning and l.copy["email_step_1"]
