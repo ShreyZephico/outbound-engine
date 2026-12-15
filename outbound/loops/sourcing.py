@@ -58,7 +58,10 @@ def build_context(lead: Lead, company: Company | None) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------ Loop A
-def run_sourcing(eng: Engine, limit: int | None = None) -> dict[str, Any]:
+def run_sourcing(eng: Engine, limit: int | None = None, *, push: bool = True, credit_factor: int = 3,
+                 label: str = "Daily sourcing", enrich_orgs: bool | None = None) -> dict[str, Any]:
+    """Find `limit` new leads. push=False stops at READY so a person decides; credit_factor caps how many Apollo
+    email reveals (credits) one run may spend per wanted lead; enrich_orgs=False skips the paid company enrichment."""
     stats = {"needed": 0, "orgs_seen": 0, "orgs_skipped": 0, "people_enriched": 0, "leads_created": 0,
              "qualified": 0, "discarded": 0, "copy_failed": 0, "pushed": 0, "errors": 0}
     breaker = eng.db.kv_get("circuit_open")
@@ -78,7 +81,7 @@ def run_sourcing(eng: Engine, limit: int | None = None) -> dict[str, Any]:
     person_filters = f.get("person_filters", {})
     exclude_countries = {c.lower() for c in f.get("exclude_countries", [])}
     exclude_industries = {c.lower() for c in f.get("exclude_industries", [])}
-    max_enrich = needed * 3  # credit guard
+    max_enrich = needed * max(1, credit_factor)  # credit guard
     cooldown = timedelta(days=eng.s.domain_cooldown_days)
     page = int(eng.db.kv_get("apollo_org_page", 1))
     new_lead_ids: list[int] = []
@@ -117,7 +120,7 @@ def run_sourcing(eng: Engine, limit: int | None = None) -> dict[str, Any]:
                     s.add(comp)
                     s.flush()
                     company_id = comp.id
-            if eng.s.apollo_enrich_orgs and not eng.s.mock_mode:
+            if eng.s.apollo_enrich_orgs and not eng.s.mock_mode and enrich_orgs is not False:
                 try:
                     extra = eng.apollo.enrich_organization(domain)
                     with eng.db.session() as s:
@@ -136,7 +139,7 @@ def run_sourcing(eng: Engine, limit: int | None = None) -> dict[str, Any]:
     # Loop B runs immediately for each new lead (event-driven in spirit, sequential in practice)
     for lid in new_lead_ids:
         try:
-            outcome = process_lead(eng, lid)
+            outcome = process_lead(eng, lid, push=push)
             stats[{"discarded": "discarded", "copy_failed": "copy_failed", "ready": "qualified",
                    "pushed": "pushed"}[outcome]] += 1
             if outcome == "pushed":
@@ -148,9 +151,10 @@ def run_sourcing(eng: Engine, limit: int | None = None) -> dict[str, Any]:
 
     eng.db.audit("sourcing_run", None, **stats)
     eng.notify.send(
-        f"Daily sourcing: {stats['leads_created']} new verified contacts -> {stats['qualified']} qualified "
+        f"{label}: {stats['leads_created']} new verified contacts -> {stats['qualified']} qualified "
         f"({stats['discarded']} below ICP, {stats['copy_failed']} failed copy QA), "
         f"{stats['pushed']} queued to email{' [DRY RUN]' if eng.s.dry_run else ''}. "
+        f"Apollo email reveals used: {stats['people_enriched']}. "
         f"Claude calls so far: {eng.brain.usage['calls']}.")
     return stats
 
@@ -186,7 +190,7 @@ def _extract_contacts(eng: Engine, company_id: int, domain: str, person_filters:
 
 
 # ------------------------------------------------------------------ Loop B
-def process_lead(eng: Engine, lead_id: int) -> str:
+def process_lead(eng: Engine, lead_id: int, push: bool = True) -> str:
     """Signals -> ICP gate -> copy -> QA -> (push). Returns discarded|copy_failed|ready|pushed."""
     with eng.db.session() as s:
         lead = s.get(Lead, lead_id)
@@ -221,7 +225,7 @@ def process_lead(eng: Engine, lead_id: int) -> str:
             eng.db.audit("copy_failed", lead_id, errors=errs)
             return "copy_failed"
         lead.status = LeadStatus.READY
-    if eng.s.dry_run:
+    if eng.s.dry_run or not push:
         return "ready"
     push_lead(eng, lead_id)
     return "pushed"
@@ -230,3 +234,27 @@ def process_lead(eng: Engine, lead_id: int) -> str:
 def push_lead(eng: Engine, lead_id: int, send_at=None) -> int:
     """Start the email sequence for a READY lead. Email 1 goes out at `send_at` if given, else in business hours."""
     return queue_lead(eng, lead_id, send_at)
+
+
+MAX_MANUAL_FETCH = 50
+
+
+def manual_fetch(eng: Engine, count: int) -> dict[str, Any]:
+    """The 'Fetch leads now' button: find `count` leads right now, spending as few Apollo credits as possible
+    (at most 2 email reveals per wanted lead, no paid company enrichment). Leads stop at READY: nothing is emailed
+    until a person presses Start emailing. Progress is kept in kv so the page can show it."""
+    count = max(1, min(int(count), MAX_MANUAL_FETCH))
+    state = eng.db.kv_get("manual_fetch") or {}
+    if state.get("state") == "running":
+        raise RuntimeError("A lead fetch is already running. Wait for it to finish.")
+    eng.db.kv_set("manual_fetch", {"state": "running", "requested": count, "started": eng.now().isoformat()})
+    try:
+        stats = run_sourcing(eng, limit=count, push=False, credit_factor=2, label="Manual fetch", enrich_orgs=False)
+        eng.db.kv_set("manual_fetch", {"state": "done", "requested": count, "finished": eng.now().isoformat(), "stats": stats})
+        return stats
+    except Exception as e:
+        log.exception("manual fetch failed")
+        eng.db.kv_set("manual_fetch", {"state": "failed", "requested": count, "finished": eng.now().isoformat(),
+                                       "error": str(e)[:300]})
+        eng.notify.send(f"Manual lead fetch failed: {e}", urgent=True)
+        raise

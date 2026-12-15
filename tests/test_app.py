@@ -293,3 +293,34 @@ def test_popup_for_reply_in_a_conversation_you_own(eng):
         inbound(eng, email, "Great, see you Monday")
         items = c.get(f"/api/notifications?after={base}", auth=AUTH).json()["items"]
         assert [i["url"] for i in items if i["kind"] == "reply"] == [f"/leads/{lid}"]
+
+
+def test_fetch_leads_button_is_credit_light_and_does_not_email(eng):
+    import time
+    from outbound.db import ScheduledAction
+    with client(eng) as c:
+        page = c.get("/leads", auth=AUTH).text
+        assert "Fetch leads now" in page and "How many leads should I fetch?" in page
+        tok = re.search(r"name=csrf value='([0-9a-f]+)'", page).group(1)
+        base = c.get("/api/notifications?after=-1", auth=AUTH).json()["latest"]
+        assert c.post("/leads/fetch", auth=AUTH, data={"csrf": "bad", "count": 2}).status_code == 403
+        assert c.post("/leads/fetch", auth=AUTH, data={"csrf": tok, "count": 2}, follow_redirects=False).status_code == 303
+        for _ in range(100):                                   # it runs in the background
+            if (eng.db.kv_get("manual_fetch") or {}).get("state") == "done":
+                break
+            time.sleep(0.1)
+        state = eng.db.kv_get("manual_fetch")
+        assert state["state"] == "done" and state["requested"] == 2
+        assert state["stats"]["people_enriched"] <= 4                          # never more than 2 reveals per wanted lead
+        with eng.db.session() as s:
+            ready = s.scalars(select(Lead).where(Lead.status == LeadStatus.READY)).all()
+            assert 1 <= len(ready) <= 2                                        # stops at READY ...
+            assert not s.scalars(select(ScheduledAction)).all()                # ... nothing is queued or emailed
+        assert eng.mail.sent == []
+        assert "Last fetch" in c.get("/leads", auth=AUTH).text
+        got = c.get(f"/api/notifications?after={base}", auth=AUTH).json()["items"]
+        assert any(i["kind"] == "fetch" and i["url"] == "/leads" for i in got)   # pop-up when it finishes
+        big = c.post("/leads/fetch", auth=AUTH, data={"csrf": tok, "count": 999}, follow_redirects=False)
+        assert big.status_code == 303
+        time.sleep(1.5)
+        assert (eng.db.kv_get("manual_fetch") or {})["requested"] == 50         # capped at 50

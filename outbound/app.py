@@ -10,6 +10,7 @@ import io
 import logging
 import os
 import secrets
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -27,7 +28,7 @@ from .db import AuditLog, Company, Lead, LeadStatus, Message, Reply, ScheduledAc
 from .engine import Engine, build_engine
 from .loops.replies import approve_action, ingest_event, process_event, reject_action, send_manual_email
 from .loops.sending import SEQ, daily_cap, sent_today, unsub_email_from_token
-from .loops.sourcing import push_lead
+from .loops.sourcing import MAX_MANUAL_FETCH, manual_fetch, push_lead
 
 log = logging.getLogger("outbound.app")
 security = HTTPBasic(auto_error=False)
@@ -518,6 +519,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         dir = "asc" if dir == "asc" else "desc"
         counts = e.db.status_counts()
         total = sum(counts.values())
+        tok_fetch = csrf_token(e)
         with e.db.session() as s:
             stmt = select(Lead).outerjoin(Company, Lead.company_id == Company.id)
             if status:
@@ -568,7 +570,8 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                      f'<select name=o aria-label="Sort leads" '
                      f'onchange="var v=this.value.split(\':\');this.form.sort.value=v[0];this.form.dir.value=v[1];this.form.submit()">'
                      f'{opts}</select></form>')
-        head = (f'<div class="list-bar"><p class="sec-sub">Showing {len(table_rows)} lead(s)'
+        head = (_fetch_panel(e, tok_fetch, now) +
+                f'<div class="list-bar"><p class="sec-sub">Showing {len(table_rows)} lead(s)'
                 f'{" matching <b>" + E(q) + "</b>" if q else ""}{". <a href=/leads>Clear search</a>" if q else ""}</p>'
                 f'{sort_form}</div>')
         cols = [("Lead", "name"), ("Role / company", "company"), ("Status", "status"), ("Fit", "fit"),
@@ -648,7 +651,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             for a, lead in rows:
                 who = (lead.full_name or lead.email) if lead else "a lead"
                 title, text, tone, kind = _TOASTS[a.event](who, a.detail or {})
-                url = f"/leads/{a.lead_id}" if a.lead_id else "/system"
+                url = f"/leads/{a.lead_id}" if a.lead_id else ("/leads" if a.event == "sourcing_run" else "/system")
                 items.append({"id": a.id, "title": title, "text": text, "tone": tone, "kind": kind, "url": url})
         return {"latest": latest, "items": items}
 
@@ -757,6 +760,26 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         with e.db.session() as s:
             first_at = s.get(ScheduledAction, aid).run_at
         return back(dest, f"Email sequence scheduled. Email 1 will go out {ui.ago_text(first_at, e.now())} IST." + (" (test mode: nothing is really sent)" if e.s.dry_run else ""))
+
+    @app.post("/leads/fetch")
+    def fetch_leads(count: int = Form(5), csrf: str = Form(""), e: Engine = Depends(admin)):
+        check_csrf(e, csrf)
+        n = max(1, min(int(count), MAX_MANUAL_FETCH))
+        if not e.s.mock_mode and not e.s.apollo_api_key:
+            return back("/leads", "Apollo is not connected: add APOLLO_API_KEY to .env first.", "red")
+        if (e.db.kv_get("manual_fetch") or {}).get("state") == "running":
+            return back("/leads", "A fetch is already running. Wait for it to finish.", "red")
+        if e.db.kv_get("circuit_open"):
+            return back("/leads", "Sending is paused by the circuit breaker; fix deliverability before finding more leads.", "red")
+
+        def work() -> None:
+            try:
+                manual_fetch(e, n)
+            except Exception:  # already logged and stored by manual_fetch
+                pass
+
+        threading.Thread(target=work, daemon=True, name="manual-fetch").start()
+        return back("/leads", f"Fetching up to {n} lead(s) from Apollo in the background. You will get a notification when it is done.")
 
     @app.post("/leads/{lead_id}/email")
     def manual_email(lead_id: int, csrf: str = Form(""), subject: str = Form(""), body: str = Form(""),
@@ -1259,6 +1282,45 @@ def _action_detail(e, tok: str, *, kind: str, status: str, run_at, created_at, d
     return f'<div class="card card-pad">{head}{box}{facts}{draft}{cancel}</div>'
 
 
+def _fetch_panel(e: Engine, tok: str, now: datetime) -> str:
+    """'Fetch leads now' button + its pop-up, and the progress / last result of the latest fetch."""
+    state = e.db.kv_get("manual_fetch") or {}
+    note = ""
+    if state.get("state") == "running":
+        note = (f'<div class="banner t-blue">{ui.icon("search")}<div><b>Fetching {int(state.get("requested", 0))} lead(s) from Apollo…</b> '
+                f'It runs in the background (about a minute per few leads). Refresh this page, or wait for the notification.</div></div>')
+    elif state.get("state") == "done":
+        st = state.get("stats") or {}
+        note = (f'<div class="banner t-green">{ui.icon("check-circle")}<div><b>Last fetch:</b> asked for {int(state.get("requested", 0))}, '
+                f'found {st.get("leads_created", 0)} verified contact(s): {st.get("qualified", 0)} ready to review, '
+                f'{st.get("discarded", 0)} below your fit score, {st.get("copy_failed", 0)} failed copy checks. '
+                f'Apollo email reveals used: {st.get("people_enriched", 0)}.</div></div>')
+    elif state.get("state") == "failed":
+        note = f'<div class="banner t-red">{ui.icon("alert")}<div><b>Last fetch failed:</b> {E(state.get("error", ""))}</div></div>'
+    opts = "".join(
+        f'<label class="send-opt"><input type=radio name=preset value="{n}"{" checked" if n == 5 else ""}> '
+        f'<span><b>{n} lead{"s" if n > 1 else ""}</b><small>{lbl}</small></span></label>'
+        for n, lbl in ((1, "Just to test, uses the fewest credits"), (5, "A small batch"), (10, "A normal batch"),
+                       (25, "A big batch"), (MAX_MANUAL_FETCH, "The most in one go")))
+    dlg = (f'<dialog class="send-dlg" id="fetch-dlg"><form method=post action="/leads/fetch" '
+           f'onsubmit="var c=this.custom.value;if(c){{this.count.value=c}}else{{this.count.value=this.querySelector(\'input[name=preset]:checked\').value}}">'
+           f'{ui.csrf_input(tok)}<input type=hidden name=count value="5">'
+           f'<h3>How many leads should I fetch?</h3>'
+           f'<p class="muted small">Apollo finds people who match your fit settings. Each lead uses about 1 Apollo credit '
+           f'(never more than 2 per lead) plus Claude to score it and write the emails. Nothing is emailed: the leads '
+           f'wait for you to press <b>Start emailing</b>.</p>{opts}'
+           f'<label class="compose-lbl" style="margin-top:14px">Or type your own number (1 to {MAX_MANUAL_FETCH})</label>'
+           f'<input name=custom type=number min=1 max={MAX_MANUAL_FETCH} class="msg-subject" placeholder="for example 7">'
+           f'<div class="actions" style="justify-content:flex-end;margin-top:6px">'
+           f'<button type=button class="btn btn-ghost" data-close>Cancel</button>'
+           f'<button class="btn btn-primary" data-confirm="Fetch leads from Apollo now? This uses Apollo credits.">'
+           f'{ui.icon("search", 16)} Fetch leads</button></div></form></dialog>')
+    return (f'<div class="fetch-bar"><div><b>Find new leads</b><span class="muted small"> Run Apollo yourself whenever you '
+            f'want, for example when the server was off at the daily time.</span></div>'
+            f'<button type=button class="btn btn-primary" data-open="fetch-dlg"{" disabled" if state.get("state") == "running" else ""}>'
+            f'{ui.icon("search", 16)} Fetch leads now</button></div>{note}{dlg}')
+
+
 def _send_dialog(lead_id: int, hidden: str, tz: ZoneInfo, now: datetime) -> str:
     """Pop-up that asks when email 1 should go out (India time). The follow-ups are then spaced from that day."""
     local_now = now.replace(tzinfo=timezone.utc).astimezone(tz)
@@ -1506,5 +1568,6 @@ _TOASTS = {
     "manual_email_sent": lambda who, d: ("Your email was sent", f"Sent to {who}.", "blue", "sent"),
     "reply_sent": lambda who, d: ("Reply sent", f"Reply sent to {who}.", "blue", "sent"),
     "process_error": lambda who, d: ("Something needs a look", f"A problem came up with {who}. Click for details.", "red", "error"),
+    "sourcing_run": lambda who, d: ("Lead fetch finished", f"{d.get('leads_created', 0)} new contact(s), {d.get('qualified', 0)} ready to review. Click to open the leads.", "green", "fetch"),
     "copy_failed": lambda who, d: ("Email writing failed", f"Could not write the emails for {who}.", "red", "error"),
 }
