@@ -23,7 +23,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import desc, func, or_, select
 
-from . import ui
+from . import leads_io, ui
 from .db import AuditLog, Company, Lead, LeadStatus, Message, Reply, ScheduledAction, Suppression
 from .engine import Engine, build_engine
 from .loops.replies import approve_action, ingest_event, process_event, reject_action, send_manual_email
@@ -665,9 +665,91 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             for a, lead in rows:
                 who = (lead.full_name or lead.email) if lead else "a lead"
                 title, text, tone, kind = _TOASTS[a.event](who, a.detail or {})
-                url = f"/leads/{a.lead_id}" if a.lead_id else ("/leads" if a.event == "sourcing_run" else "/system")
+                url = f"/leads/{a.lead_id}" if a.lead_id else ("/leads" if a.event in ("sourcing_run", "import_finished") else "/system")
                 items.append({"id": a.id, "title": title, "text": text, "tone": tone, "kind": kind, "url": url})
         return {"latest": latest, "items": items}
+
+    # ----------------------------------------------------------- import / export
+    def _download(content: bytes, ctype: str, filename: str) -> Response:
+        return Response(content, media_type=ctype, headers={"Content-Disposition": f'attachment; filename="{filename}"',
+                                                            "Cache-Control": "no-store"})
+
+    @app.get("/leads/import", response_class=HTMLResponse)
+    def import_form(msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
+        return page(e, title="Import leads", active="leads", body=leads_io.import_page(csrf_token(e), e.db.kv_get("import_last")),
+                    msg=msg, tone=tone)
+
+    @app.get("/leads/import/template.xlsx")
+    def import_template_xlsx(e: Engine = Depends(admin)):
+        return _download(leads_io.build_template_xlsx(),
+                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "leads-template.xlsx")
+
+    @app.get("/leads/import/template.csv")
+    def import_template_csv(e: Engine = Depends(admin)):
+        return _download(leads_io.build_template_csv(), "text/csv; charset=utf-8", "leads-template.csv")
+
+    @app.post("/leads/import/check", response_class=HTMLResponse)
+    async def import_check(request: Request, e: Engine = Depends(admin)):
+        form = await request.form()
+        check_csrf(e, str(form.get("csrf", "")))
+        up = form.get("file")
+        if up is None or not hasattr(up, "read"):
+            return back("/leads/import", "Choose a file first.", "red")
+        data = await up.read(leads_io.MAX_BYTES + 1)
+        fname = getattr(up, "filename", "") or "upload"
+        try:
+            rows, ignored = leads_io.parse_upload(fname, data)
+        except leads_io.ImportFileError as ex:
+            return back("/leads/import", str(ex), "red")
+        except Exception:
+            log.exception("import file could not be read")
+            return back("/leads/import", "This file could not be read. Download the template and try again.", "red")
+        results = leads_io.validate_rows(e, rows)
+        token = leads_io.new_token()
+        e.db.kv_set("import_pending", {"token": token, "file": fname, "ignored": ignored, "results": results})
+        return page(e, title="Check your file", active="leads",
+                    body=leads_io.report_page(csrf_token(e), token, fname, results, ignored))
+
+    @app.post("/leads/import/confirm", response_class=HTMLResponse)
+    def import_confirm(token: str = Form(""), run_ai: str = Form(""), csrf: str = Form(""), e: Engine = Depends(admin)):
+        check_csrf(e, csrf)
+        pend = e.db.kv_get("import_pending") or {}
+        if not pend or not secrets.compare_digest(str(pend.get("token", "")), token):
+            return back("/leads/import", "This check has expired or was already imported. Upload the file again.", "red")
+        e.db.kv_set("import_pending", {})  # a second click cannot import twice
+        # the data may have changed since the check: validate again, then save
+        rows = [(r["row"], r["data"]) for r in pend["results"]]
+        results = leads_io.validate_rows(e, rows)
+        out = leads_io.apply_import(e, results)
+        failed = [r for r in results if r["problems"]] + out["skipped"]
+        new_ids = out["created"]
+        with e.db.session() as s:
+            need_ai = [i for i in new_ids if s.get(Lead, i).status == LeadStatus.NEW]
+        e.db.kv_set("import_failed", {"token": token, "results": failed})
+        e.db.kv_set("import_last", {"created": len(new_ids), "failed": len(failed), "file": pend.get("file")})
+        e.db.audit("leads_imported", None, file=pend.get("file"), created=len(new_ids), failed=len(failed), claude_pending=len(need_ai))
+        ai_started = bool(run_ai) and bool(need_ai)
+        if ai_started:
+            threading.Thread(target=leads_io.run_ai_for, args=(e, need_ai), daemon=True, name="import-ai").start()
+        return page(e, title="Import finished", active="leads",
+                    body=leads_io.done_page(len(new_ids), failed, ai_started, len(need_ai), token))
+
+    @app.get("/leads/import/failed/{token}.csv")
+    def import_failed(token: str, e: Engine = Depends(admin)):
+        pend = e.db.kv_get("import_pending") or {}
+        done = e.db.kv_get("import_failed") or {}
+        src = pend if pend.get("token") == token else done if done.get("token") == token else None
+        if not src:
+            raise HTTPException(404, "expired: upload the file again")
+        return _download(leads_io.failed_csv(src["results"]), "text/csv; charset=utf-8", "failed-rows.csv")
+
+    @app.get("/leads/export")
+    def export_leads(format: str = "xlsx", status: str | None = None, q: str | None = None, e: Engine = Depends(admin)):
+        if VIEWER.get():
+            raise HTTPException(403, "export is only for the admin login")
+        content, ctype, fname = leads_io.export_leads(e, "csv" if format == "csv" else "xlsx", status or None, q or None)
+        e.db.audit("leads_exported", None, format=format, status=status or "all")
+        return _download(content, ctype, fname)
 
     @app.get("/leads/{lead_id}", response_class=HTMLResponse)
     def lead_detail(lead_id: int, msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
@@ -1337,8 +1419,11 @@ def _fetch_panel(e: Engine, tok: str, now: datetime) -> str:
            f'{ui.icon("search", 16)} Fetch leads</button></div></form></dialog>')
     return (f'<div class="fetch-bar"><div><b>Find new leads</b><span class="muted small"> Run Apollo yourself whenever you '
             f'want, for example when the server was off at the daily time.</span></div>'
+            f'<div class="bar-btns"><a class="btn btn-ghost" href="/leads/import">{ui.icon("upload", 16)} Import leads</a>'
+            f'<a class="btn btn-ghost" href="/leads/export?format=xlsx">{ui.icon("download", 16)} Export Excel</a>'
+            f'<a class="btn btn-ghost" href="/leads/export?format=csv">CSV</a>'
             f'<button type=button class="btn btn-primary" data-open="fetch-dlg"{" disabled" if state.get("state") == "running" else ""}>'
-            f'{ui.icon("search", 16)} Fetch leads now</button></div>{note}{dlg}')
+            f'{ui.icon("search", 16)} Fetch leads now</button></div></div>{note}{dlg}')
 
 
 def _send_dialog(lead_id: int, hidden: str, tz: ZoneInfo, now: datetime) -> str:
@@ -1592,5 +1677,6 @@ _TOASTS = {
     "reply_sent": lambda who, d: ("Reply sent", f"Reply sent to {who}.", "blue", "sent"),
     "process_error": lambda who, d: ("Something needs a look", f"A problem came up with {who}. Click for details.", "red", "error"),
     "sourcing_run": lambda who, d: ("Lead fetch finished", f"{d.get('leads_created', 0)} new contact(s), {d.get('qualified', 0)} ready to review. Click to open the leads.", "green", "fetch"),
+    "import_finished": lambda who, d: ("Imported leads are ready", f"{d.get('ready', 0)} ready to review, {d.get('discarded', 0)} below your fit score, {d.get('copy_failed', 0)} failed copy checks. Click to open the leads.", "green", "fetch"),
     "copy_failed": lambda who, d: ("Email writing failed", f"Could not write the emails for {who}.", "red", "error"),
 }

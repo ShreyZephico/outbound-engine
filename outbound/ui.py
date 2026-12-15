@@ -38,6 +38,7 @@ _ICON_PATHS = {
     "alert": '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/>'
              '<path d="M12 17h.01"/>',
     "search": '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+    "upload": '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
     "download": '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
     "linkedin": '<path d="M16 8a6 6 0 0 1 6 6v7h-4v-7a2 2 0 0 0-4 0v7h-4v-7a6 6 0 0 1 6-6z"/><rect x="2" y="9" '
                 'width="4" height="12"/><circle cx="4" cy="4" r="2"/>',
@@ -850,6 +851,19 @@ a.next:hover b{color:var(--brand)}
 .msg-body{white-space:pre-wrap;font-size:13.5px;color:var(--text-2);line-height:1.6;padding:0 14px 12px}
 .fetch-bar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:14px 18px;margin-bottom:14px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
 .fetch-bar .btn[disabled]{opacity:.5;cursor:not-allowed}
+.imp .card{padding:18px 22px;margin-bottom:16px}
+.imp .card h3{margin:0 0 10px;font-size:16px}
+.imp .card .actions{margin-top:14px}
+.imp .card form .send-opt{margin-bottom:12px}
+.kpis{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+.kpi{flex:1;min-width:140px;padding:14px 18px;border:1px solid var(--line);border-radius:14px;background:var(--panel)}
+.kpi b{display:block;font-size:26px;line-height:1.1}
+.kpi span{font-size:12.5px;color:var(--text-2)}
+ul.why{margin:0;padding-left:18px;font-size:13px}
+ul.why li{margin:2px 0}
+.red{color:var(--red)}
+.fetch-bar .bar-btns{display:flex;gap:8px;flex-wrap:wrap}
+.import-form input[type=file]{padding:10px}
 .msg-cc{font-size:12px;color:var(--muted);padding:0 14px 6px}
 .msg-sig{white-space:pre-wrap;font-size:12px;color:var(--muted);padding:0 14px 6px}
 .msg-foot{font-size:11.5px;color:var(--muted);padding:6px 14px 10px;margin:0 14px;border-top:1px dashed var(--line);padding-left:0}
