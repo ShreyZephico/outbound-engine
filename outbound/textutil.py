@@ -34,3 +34,28 @@ def strip_quoted(text: str) -> str:
 def text_to_html(text: str) -> str:
     paras = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
     return "<br><br>".join(htmllib.escape(p).replace("\n", "<br>") for p in paras)
+
+
+def base_email(email: str) -> str:
+    """ram+vishal@x.com -> ram@x.com. Plus-addressing lets several test leads share one real mailbox."""
+    local, _, domain = (email or "").strip().lower().partition("@")
+    return f"{local.split('+', 1)[0]}@{domain}"
+
+
+_ADDR = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+
+
+def parse_cc(raw: str, exclude: tuple[str, ...] = ()) -> list[str]:
+    """'a@x.com, b@y.com' -> ['a@x.com', 'b@y.com']. Commas, semicolons, spaces and new lines all separate."""
+    out: list[str] = []
+    for part in re.split(r"[,;\s]+", raw or ""):
+        part = part.strip().lower()
+        if not part:
+            continue
+        if not _ADDR.match(part):
+            raise ValueError(f"'{part}' is not a valid email address for CC.")
+        if part not in out and part not in {e.lower() for e in exclude}:
+            out.append(part)
+    if len(out) > 10:
+        raise ValueError("At most 10 CC addresses.")
+    return out

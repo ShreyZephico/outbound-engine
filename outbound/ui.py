@@ -848,6 +848,7 @@ a.next:hover b{color:var(--brand)}
 .msg-time{font-size:12px;color:var(--muted);white-space:nowrap}
 .msg-subj{font-weight:600;font-size:13.5px;padding:0 14px 6px;color:var(--text)}
 .msg-body{white-space:pre-wrap;font-size:13.5px;color:var(--text-2);line-height:1.6;padding:0 14px 12px}
+.msg-cc{font-size:12px;color:var(--muted);padding:0 14px 6px}
 .msg-sig{white-space:pre-wrap;font-size:12px;color:var(--muted);padding:0 14px 6px}
 .msg-foot{font-size:11.5px;color:var(--muted);padding:6px 14px 10px;margin:0 14px;border-top:1px dashed var(--line);padding-left:0}
 .chip{display:inline-block;font-size:11px;padding:2px 8px;border-radius:999px;background:var(--panel-2);border:1px solid var(--line);color:var(--muted);white-space:nowrap}

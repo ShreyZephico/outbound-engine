@@ -110,6 +110,7 @@ class Message(Base):
     text: Mapped[str] = mapped_column(Text)
     provider_id: Mapped[str | None] = mapped_column(String(64), index=True)
     dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
+    cc: Mapped[str | None] = mapped_column(String(1000))  # comma-separated CC addresses of an outgoing email
     at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
 
 
@@ -178,6 +179,11 @@ class Database:
 
     def create_all(self) -> None:
         Base.metadata.create_all(self.engine)
+        if self.engine.dialect.name == "sqlite":  # older database files: add the column that is new
+            with self.engine.begin() as c:
+                cols = {r[1] for r in c.exec_driver_sql("PRAGMA table_info(messages)")}
+                if cols and "cc" not in cols:
+                    c.exec_driver_sql("ALTER TABLE messages ADD COLUMN cc VARCHAR(1000)")
 
     @contextmanager
     def session(self) -> Iterator[Session]:

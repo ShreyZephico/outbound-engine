@@ -13,6 +13,7 @@ from sqlalchemy import func, select
 
 from ..db import Lead, LeadStatus, Message, ScheduledAction, Suppression
 from ..engine import Engine
+from ..textutil import base_email
 from ..timing import add_business_days, lead_tz, schedule_on_date, schedule_reply
 
 log = logging.getLogger("outbound.sending")
@@ -61,8 +62,16 @@ def footer(eng: Engine, email: str) -> str:
     return 'If you\'d rather not hear from me, just reply "unsubscribe".'
 
 
-def compose(eng: Engine, body: str, email: str) -> str:
-    return f"{body.strip()}\n\n{signature(eng)}\n\n{footer(eng, email)}".replace("\n\n\n", "\n\n")
+def compose(eng: Engine, body: str, email: str, own_signature: bool = False) -> str:
+    """Body + our signature + opt-out line. A hand-written email that already ends with its own signature
+    (own_signature) gets only the opt-out line, so the signature is not doubled."""
+    sig = "" if own_signature else f"{signature(eng)}\n\n"
+    return f"{body.strip()}\n\n{sig}{footer(eng, email)}".replace("\n\n\n", "\n\n")
+
+
+def is_allowed_test(eng: Engine, email: str) -> bool:
+    """Exact addresses listed in ALLOW_TEST_EMAILS may be emailed even on a suppressed domain (plus-variants too)."""
+    return base_email(email) in {base_email(x) for x in eng.s.allow_test_emails.split(",") if x.strip()}
 
 
 def day_start_utc(eng: Engine):
@@ -100,10 +109,11 @@ def thread_for(eng: Engine, lead_id: int, exclude_provider_id: str | None = None
 
 
 def record_message(eng: Engine, lead_id: int, direction: str, subject: str | None, text: str,
-                   provider_id: str | None, step: int | None = None, dry_run: bool = False) -> None:
+                   provider_id: str | None, step: int | None = None, dry_run: bool = False,
+                   cc: str | None = None) -> None:
     with eng.db.session() as s:
         s.add(Message(lead_id=lead_id, direction=direction, step=step, subject=subject, text=text,
-                      provider_id=provider_id, dry_run=dry_run, at=eng.now()))
+                      provider_id=provider_id, dry_run=dry_run, cc=cc, at=eng.now()))
 
 
 # ------------------------------------------------------------------ queueing
@@ -169,7 +179,7 @@ def run_sequence_action(eng: Engine, aid: int) -> str:
         copy = dict(lead.copy or {})
         suppressed = s.scalar(select(func.count()).select_from(Suppression).where(
             Suppression.value.in_([email, email.split("@", 1)[1]]))) > 0
-        suppressed = suppressed and email not in {x.strip().lower() for x in eng.s.allow_test_emails.split(",")}
+        suppressed = suppressed and not is_allowed_test(eng, email)
     tz = lead_tz(tzname, eng.s.default_timezone)
 
     if not eng.s.mock_mode and email.rsplit(".", 1)[-1] in _RESERVED_TLDS:
@@ -192,7 +202,7 @@ def run_sequence_action(eng: Engine, aid: int) -> str:
 
     try:
         subject = copy["subject_line"] if step == 1 else "Re: " + copy["subject_line"]
-        body = compose(eng, copy[f"email_step_{step}"], email)
+        body = compose(eng, copy[f"email_step_{step}"], email, own_signature=bool(copy.get("own_signature")))
         last_out = None
         if step > 1:
             with eng.db.session() as s:

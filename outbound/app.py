@@ -760,11 +760,11 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
 
     @app.post("/leads/{lead_id}/email")
     def manual_email(lead_id: int, csrf: str = Form(""), subject: str = Form(""), body: str = Form(""),
-                     e: Engine = Depends(admin)):
+                     cc: str = Form(""), e: Engine = Depends(admin)):
         check_csrf(e, csrf)
         dest = f"/leads/{lead_id}"
         try:
-            r = send_manual_email(e, lead_id, subject, body)
+            r = send_manual_email(e, lead_id, subject, body, cc)
         except ValueError as ex:
             return back(dest, str(ex), "red")
         except Exception as ex:  # Zoho problem etc.: say so instead of a 500, and nothing is recorded as sent
@@ -1302,9 +1302,9 @@ def _conversation(l: Lead, thread: list[Message], tok: str, now: datetime, reps:
         if rep is not None and not mine:
             tags += ui.intent_badge(rep.intent, rep.confidence)
         prev = " ".join(body.split())[:110]
-        small = ""
+        small = f'<div class="msg-cc">CC: {E(m.cc)}</div>' if getattr(m, "cc", None) else ""
         if sig or foot:
-            small = f'<div class="msg-sig">{E(sig)}</div><div class="msg-foot">{E(foot)}</div>'
+            small += f'<div class="msg-sig">{E(sig)}</div><div class="msg-foot">{E(foot)}</div>'
         return (f'<details class="msg {"msg-out" if mine else "msg-in"}"{" open" if is_open else ""}>'
                 f'<summary><span class="msg-who">{E(who)}</span>{tags}'
                 f'<span class="msg-prev">{E(prev)}</span><span class="msg-time">{ui.ago(m.at, now)}</span></summary>'
@@ -1322,6 +1322,8 @@ def _conversation(l: Lead, thread: list[Message], tok: str, now: datetime, reps:
         form = (f'<details class="compose"><summary class="btn btn-primary">{ui.icon("send", 16)} Write an email</summary>'
                 f'<form method=post action="/leads/{l.id}/email">{ui.csrf_input(tok)}'
                 f'<div class="compose-to"><span>To:</span> <b>{E(l.full_name or l.email)}</b> <span>&lt;{E(l.email)}&gt;</span></div>'
+                f'<label class="compose-lbl">CC <span class="muted">(optional, separate several addresses with commas)</span></label>'
+                f'<input name=cc class="msg-subject" placeholder="name@company.com, other@company.com" autocomplete="off">'
                 f'<label class="compose-lbl">Subject</label>'
                 f'<input name=subject value="{E(subject)}" class="msg-subject" placeholder="Subject">'
                 f'<label class="compose-lbl">Message</label>'

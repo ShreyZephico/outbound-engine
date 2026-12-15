@@ -97,22 +97,25 @@ class ZohoMailClient:
         data = res.get("data") or {}
         return {"message_id": str(data.get("messageId") or ""), "raw": res}
 
-    def reply(self, *, reply_to: str | None, to: str, subject: str, text: str, html: bool = True) -> dict:
+    def reply(self, *, reply_to: str | None, to: str, subject: str, text: str, html: bool = True,
+              cc: str | None = None) -> dict:
         """Reply inside the thread of message `reply_to`; falls back to a plain send if Zoho refuses."""
         if not reply_to:
-            return self.send(to=to, subject=subject, text=text, html=html)
+            return self.send(to=to, subject=subject, text=text, html=html, cc=cc)
         body: dict[str, Any] = {
             "action": "reply", "fromAddress": self.from_email, "toAddress": to, "subject": subject,
             "content": text_to_html(text) if html else text,
             "mailFormat": "html" if html else "plaintext", "askReceipt": "no",
         }
+        if cc:
+            body["ccAddress"] = cc
         try:
             res = self._call("POST", f"/api/accounts/{self.account_id}/messages/{reply_to}", json=body)
         except ApiError as e:
             if e.status not in (400, 404):
                 raise
             log.warning("threaded reply refused (%s); sending as a new message with the same subject", e.status)
-            return self.send(to=to, subject=subject, text=text, html=html)
+            return self.send(to=to, subject=subject, text=text, html=html, cc=cc)
         data = res.get("data") or {}
         return {"message_id": str(data.get("messageId") or ""), "raw": res}
 

@@ -122,12 +122,13 @@ class FakeMail:
 
     def send(self, *, to: str, subject: str, text: str, html: bool = True, cc: str | None = None) -> dict:
         mid = self._id()
-        self.sent.append({"id": mid, "to": to, "subject": subject, "text": text, "reply_to": None})
+        self.sent.append({"id": mid, "to": to, "subject": subject, "text": text, "reply_to": None, "cc": cc})
         return {"message_id": mid}
 
-    def reply(self, *, reply_to: str | None, to: str, subject: str, text: str, html: bool = True) -> dict:
+    def reply(self, *, reply_to: str | None, to: str, subject: str, text: str, html: bool = True,
+              cc: str | None = None) -> dict:
         mid = self._id()
-        self.sent.append({"id": mid, "to": to, "subject": subject, "text": text, "reply_to": reply_to})
+        self.sent.append({"id": mid, "to": to, "subject": subject, "text": text, "reply_to": reply_to, "cc": cc})
         return {"message_id": mid}
 
     def simulate_inbound(self, email: str, text: str, subject: str | None = None, sender: str | None = None) -> dict:

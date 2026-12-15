@@ -505,3 +505,44 @@ def test_manual_email_refuses_opted_out_and_respects_test_mode(eng):
     assert len(eng.mail.sent) == before
     with eng.db.session() as s:
         assert s.scalars(select(Message).where(Message.lead_id == b.id, Message.step.is_(None))).first().dry_run
+
+
+def test_cc_on_a_manual_email():
+    import pytest
+    from outbound.textutil import parse_cc
+    assert parse_cc("A@x.com; b@y.com,  a@x.com\nc@z.org", exclude=("c@z.org",)) == ["a@x.com", "b@y.com"]
+    with pytest.raises(ValueError):
+        parse_cc("not-an-email")
+
+
+def test_manual_email_with_cc_is_sent_and_recorded(eng):
+    from outbound.loops.replies import send_manual_email
+    run_sourcing(eng, limit=1)
+    lid, e = queued(eng)[0].id, queued(eng)[0].email
+    send_manual_email(eng, lid, "Meeting", "Here is the link", cc="boss@acme.example, " + e)
+    assert eng.mail.sent[-1]["cc"] == "boss@acme.example"                   # the lead itself is not CC'd to itself
+    with eng.db.session() as s:
+        assert s.scalars(select(Message).where(Message.lead_id == lid).order_by(Message.id.desc())).first().cc == "boss@acme.example"
+
+
+def test_hand_written_email_keeps_its_own_signature_and_plus_addresses_route_replies(eng):
+    from outbound.loops.sending import compose
+    body = "Hi,\nHello there.\n\nBest,\nRam\nBusiness head"
+    out = compose(eng, body, "x@y.com", own_signature=True)
+    assert out.count("Ram") == 1 and "Acme Pipeline" not in out and "unsubscribe" in out   # no doubled signature
+    run_sourcing(eng, limit=2)
+    leads = queued(eng)
+    with eng.db.session() as s:
+        for i, l in enumerate(s.scalars(select(Lead).where(Lead.id.in_([x.id for x in leads])))):
+            l.email = f"ram{'+' + str(i) if i else ''}@mailbox.example"       # two leads, one real mailbox
+    a, b = "ram@mailbox.example", "ram+1@mailbox.example"
+    eng.clock[0] += timedelta(days=1)
+    with eng.db.session() as s:   # the second lead was emailed last
+        for who, minutes in ((a, 0), (b, 5)):
+            s.add(Message(lead_id=lead(eng, who).id, direction="out", step=1, subject="x", text="x", at=eng.now() + timedelta(minutes=minutes)))
+    eng.mail.simulate_inbound(a, "Interested, tell me more")
+    eng.db.kv_set("inbox_cursor_ms", 0)
+    poll_inbox(eng); process_pending_events(eng)
+    with eng.db.session() as s:
+        got = s.scalars(select(Message).where(Message.direction == "in")).all()
+        assert len(got) == 1 and got[0].lead_id == lead(eng, b).id           # went to the lead we emailed last
