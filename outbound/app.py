@@ -719,7 +719,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         token = leads_io.new_token()
         e.db.kv_set("import_pending", {"token": token, "file": fname, "ignored": ignored, "results": results})
         return page(e, title="Check your file", active="leads",
-                    body=leads_io.report_page(csrf_token(e), token, fname, results, ignored))
+                    body=leads_io.report_page(csrf_token(e), token, fname, results, ignored, e.s.icp_min_score))
 
     @app.post("/leads/import/confirm", response_class=HTMLResponse)
     def import_confirm(token: str = Form(""), csrf: str = Form(""), e: Engine = Depends(admin)):
@@ -1731,6 +1731,6 @@ _TOASTS = {
     "reply_sent": lambda who, d: ("Reply sent", f"Reply sent to {who}.", "blue", "sent"),
     "process_error": lambda who, d: ("Something needs a look", f"A problem came up with {who}. Click for details.", "red", "error"),
     "sourcing_run": lambda who, d: ("Lead fetch finished", f"{d.get('leads_created', 0)} new contact(s), {d.get('qualified', 0)} ready to review. Click to open the leads.", "green", "fetch"),
-    "import_finished": lambda who, d: ("Imported leads are ready", f"{d.get('ready', 0)} ready to review, {d.get('copy_failed', 0)} failed copy checks, {d.get('errors', 0)} errors. Click to open the leads.", "green", "fetch"),
+    "import_finished": lambda who, d: ("Imported leads are ready", f"{d.get('ready', 0)} ready to review, {d.get('discarded', 0)} below the fit score, {d.get('copy_failed', 0)} failed copy checks, {d.get('errors', 0)} errors. Click to open the leads.", "green", "fetch"),
     "copy_failed": lambda who, d: ("Email writing failed", f"Could not write the emails for {who}.", "red", "error"),
 }

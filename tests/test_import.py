@@ -136,7 +136,9 @@ def test_placeholders_and_short_text_fail_but_partial_text_is_allowed(eng):
     assert r[3]["problems"] == []
 
 
-def test_partial_text_is_kept_and_gaps_are_filled_by_claude(eng):
+def test_partial_text_is_kept_and_gaps_are_filled_by_claude(eng, monkeypatch):
+    from outbound.brain.schemas import ScoreResult
+    monkeypatch.setattr(eng.brain, "score", lambda ctx: ScoreResult(icp_score=8, reasoning="Good fit", best_hook=None))
     csv = HEAD.strip() + ",email_1,linkedin_note" + chr(10) + "par@part.com,Pat,,,,,,," + chr(34) + LONG + " mine" + chr(34) + "," + chr(10)
     with client(eng) as c:
         r = upload(c, "p.csv", csv.encode())
@@ -353,3 +355,56 @@ def test_viewer_cannot_delete(eng):
         assert r.status_code in (401, 403)
     with eng.db.session() as s:
         assert s.query(Lead).count() == 1
+
+
+def test_low_score_from_file_gets_no_emails_and_no_claude_calls(eng, monkeypatch):
+    csv = HEAD + "low@low-demo.com,Lou,,CEO,Low Demo,low-demo.com,4," + chr(10)
+    for name in ("score", "write_copy"):
+        monkeypatch.setattr(eng.brain, name, lambda *a, **k: (_ for _ in ()).throw(AssertionError("Claude must not be called")))
+    with client(eng) as c:
+        r = upload(c, "l.csv", csv.encode())
+        assert "score below 7" in r.text and "Low fit" in r.text
+        done = confirm(c, r.text)
+        assert "1 lead(s) imported" in done.text and "working on" not in done.text
+    with eng.db.session() as s:
+        l = s.scalar(select(Lead).where(Lead.email == "low@low-demo.com"))
+        assert l.status == LeadStatus.DISCARDED_LOW_ICP and l.icp_score == 4 and not l.copy and not l.linkedin_note
+        assert "below the minimum 7" in l.icp_reasoning
+
+
+def test_low_score_with_own_emails_is_still_low_fit(eng):
+    row = {k: "" for k in leads_io.KEYS}
+    row.update(email="own@low-demo.com", first_name="Own", icp_score=3, email_subject="S", email_1=LONG, email_2=LONG, email_3=LONG)
+    with client(eng) as c:
+        r = upload(c, "l.xlsx", xlsx([[row[k] for k in leads_io.KEYS]]), "application/octet-stream")
+        confirm(c, r.text)
+    with eng.db.session() as s:
+        assert s.scalar(select(Lead).where(Lead.email == "own@low-demo.com")).status == LeadStatus.DISCARDED_LOW_ICP
+
+
+def test_claude_low_score_means_no_emails_written(eng, monkeypatch):
+    from outbound.brain.schemas import ScoreResult
+    written = []
+    monkeypatch.setattr(eng.brain, "write_copy", lambda *a, **k: written.append(1))
+    monkeypatch.setattr(eng.brain, "score", lambda ctx: ScoreResult(icp_score=3, reasoning="Not a fit", best_hook=None))
+    real_run = leads_io.run_ai_for
+    monkeypatch.setattr(leads_io, "run_ai_for", lambda e, ids: None)
+    with client(eng) as c:
+        r = upload(c, "x.csv", (HEAD + "cl@cl-demo.com,Cleo,,CTO,Cl Demo,cl-demo.com,," + chr(10)).encode())
+        confirm(c, r.text)
+    with eng.db.session() as s:
+        lid = s.scalar(select(Lead.id).where(Lead.email == "cl@cl-demo.com"))
+    stats = real_run(eng, [lid])
+    assert stats["discarded"] == 1 and not written
+    with eng.db.session() as s:
+        l = s.get(Lead, lid)
+        assert l.status == LeadStatus.DISCARDED_LOW_ICP and l.icp_score == 3 and not l.copy
+
+
+def test_score_at_minimum_passes_and_writes(eng):
+    csv = HEAD + "ok7@ok-demo.com,Ola,,CEO,Ok Demo,ok-demo.com,7," + chr(10)
+    with client(eng) as c:
+        r = upload(c, "o.csv", csv.encode())
+        assert "score below" not in r.text
+        confirm(c, r.text)
+    assert wait_ready(eng, "ok7@ok-demo.com") == LeadStatus.READY

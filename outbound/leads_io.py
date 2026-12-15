@@ -364,6 +364,11 @@ def fully_filled(d: dict[str, str]) -> bool:
     return has_copy(d) and bool(d.get("icp_score")) and bool(d.get("linkedin_note"))
 
 
+def low_given(d: dict[str, str], min_score: int) -> bool:
+    """The file's own score is below the minimum fit score: no emails are written for this lead."""
+    return bool(d.get("icp_score")) and int(d["icp_score"]) < min_score
+
+
 def ai_parts(d: dict[str, str]) -> list[str]:
     """What Claude will fill in for this row."""
     out = []
@@ -394,6 +399,7 @@ def apply_import(eng: Engine, results: list[dict[str, Any]]) -> dict[str, Any]:
     """Create the leads for rows without problems. Re-checks duplicates (the data may have changed since the check)."""
     created: list[int] = []
     skipped: list[dict[str, Any]] = []
+    low_audits: list[dict[str, Any]] = []
     for r in results:
         if r["problems"]:
             continue
@@ -425,7 +431,12 @@ def apply_import(eng: Engine, results: list[dict[str, Any]]) -> dict[str, Any]:
                 given = {k: d[k] for k in COPY_KEYS + ("linkedin_note",) if d[k]}
                 if given:
                     lead.person_data = {**person, "import_given": {**given, "own_signature": _truthy(d["own_signature"])}}
-                if fully_filled(d):
+                if low_given(d, eng.s.icp_min_score):
+                    lead.status = LeadStatus.DISCARDED_LOW_ICP
+                    lead.icp_reasoning = (f"Fit score {d['icp_score']} from your file is below the minimum {eng.s.icp_min_score}: "
+                                          f"no emails or LinkedIn note were written.")
+                    low_audits.append({"email": d["email"], "score": int(d["icp_score"]), "source": "import"})
+                elif fully_filled(d):
                     lead.status = LeadStatus.READY
                     lead.angle = "imported"
                     lead.linkedin_note = d["linkedin_note"]
@@ -439,12 +450,15 @@ def apply_import(eng: Engine, results: list[dict[str, Any]]) -> dict[str, Any]:
         except Exception as e:  # one bad row must not stop the others
             log.exception("import row %s failed", r["row"])
             skipped.append({**r, "problems": [f"could not be saved: {e.__class__.__name__}"]})
+    for a in low_audits:  # written after the lead sessions are closed (SQLite allows one writer at a time)
+        eng.db.audit("discarded_low_icp", None, **a)
     return {"created": created, "skipped": skipped}
 
 
 def complete_lead(eng: Engine, lead_id: int) -> str:
     """Fill what the file left empty (fit score, email text, LinkedIn note) with Claude and keep what the person wrote.
-    The lead is never discarded for a low score: the person chose it. Stops at READY. Returns ready|copy_failed."""
+    Flow: score first (the file's score, else Claude's). Only a lead that meets the minimum fit score gets emails and a
+    LinkedIn note; below it the lead is marked Low fit and nothing is written. Returns ready|copy_failed|discarded."""
     from .brain.schemas import ANGLES  # noqa: F401  (schema check only)
     from .copy_check import check_copy
     from .loops.sourcing import build_context
@@ -459,6 +473,20 @@ def complete_lead(eng: Engine, lead_id: int) -> str:
     # A score from the file is used as it is: our ICP scoring is skipped (no Claude call). Without one, Claude scores it.
     score = None if had_score else eng.brain.score(context)
     hook = score.best_hook if score else None
+    final_score = score.icp_score if score else None
+    if final_score is None:
+        with eng.db.session() as s:
+            final_score = s.get(Lead, lead_id).icp_score
+    if final_score < eng.s.icp_min_score or (score is not None and score.disqualifier):
+        with eng.db.session() as s:
+            lead = s.get(Lead, lead_id)
+            if score is not None:
+                lead.icp_score, lead.icp_reasoning = score.icp_score, score.reasoning
+            else:
+                lead.icp_reasoning = f"Fit score {final_score} from your file is below the minimum {eng.s.icp_min_score}."
+            lead.status = LeadStatus.DISCARDED_LOW_ICP
+        eng.db.audit("discarded_low_icp", lead_id, score=final_score, why=(score.disqualifier or score.reasoning) if score else "score from file")
+        return "discarded"
     copy, errs = None, []
     if need_copy:
         learnings = eng.db.kv_get("copy_learnings", []) or []
@@ -496,7 +524,7 @@ def complete_lead(eng: Engine, lead_id: int) -> str:
 
 def run_ai_for(eng: Engine, lead_ids: list[int]) -> dict[str, int]:
     """Claude completes every imported lead that has gaps (score, emails, LinkedIn note); one failure never stops the rest."""
-    stats = {"ready": 0, "copy_failed": 0, "errors": 0}
+    stats = {"ready": 0, "discarded": 0, "copy_failed": 0, "errors": 0}
     for lid in lead_ids:
         try:
             stats[complete_lead(eng, lid)] += 1
@@ -629,14 +657,16 @@ def import_page(tok: str, last: dict[str, Any] | None = None) -> str:
             f'<div class="card"><h3>What each column means</h3>{_guide_table()}</div></div>')
 
 
-def report_page(tok: str, token: str, filename: str, results: list[dict[str, Any]], ignored: list[str]) -> str:
+def report_page(tok: str, token: str, filename: str, results: list[dict[str, Any]], ignored: list[str], min_score: int = 7) -> str:
     ok = [r for r in results if not r["problems"]]
     bad = [r for r in results if r["problems"]]
-    need_ai = sum(1 for r in ok if not fully_filled(r["data"]))
-    full = len(ok) - need_ai
-    n_score = sum(1 for r in ok if not r["data"]["icp_score"])
-    n_mail = sum(1 for r in ok if not has_copy(r["data"]))
-    n_note = sum(1 for r in ok if not r["data"]["linkedin_note"])
+    low = sum(1 for r in ok if low_given(r["data"], min_score))
+    need_ai = sum(1 for r in ok if not fully_filled(r["data"]) and not low_given(r["data"], min_score))
+    full = len(ok) - need_ai - low
+    todo = [r for r in ok if not fully_filled(r["data"]) and not low_given(r["data"], min_score)]
+    n_score = sum(1 for r in todo if not r["data"]["icp_score"])
+    n_mail = sum(1 for r in todo if not has_copy(r["data"]))
+    n_note = sum(1 for r in todo if not r["data"]["linkedin_note"])
     kpis = (f'<div class="kpis"><div class="kpi"><b>{len(results)}</b><span>rows read</span></div>'
             f'<div class="kpi"><b style="color:var(--green)">{len(ok)}</b><span>ready to import</span></div>'
             f'<div class="kpi"><b style="color:var(--red)">{len(bad)}</b><span>will fail</span></div></div>')
@@ -676,10 +706,14 @@ def report_page(tok: str, token: str, filename: str, results: list[dict[str, Any
         if need_ai:
             ai = (f'<div class="banner t-blue">{ui.icon("search")}<div><b>Claude will fill the gaps automatically for {need_ai} lead(s)</b>: '
                   f'fit score for {n_score}, emails for {n_mail}, LinkedIn note for {n_note}. Anything you wrote in the file is kept. '
+                  f'Claude first checks the fit score: emails and the LinkedIn note are written only when it is at least {min_score}; '
+                  f'a lower score is marked Low fit and nothing is written. '
                   f'This uses Claude credits (about 2 calls per lead) and runs in the background after you confirm.</div></div>')
+        low_note = (f'<div class="banner t-red">{ui.icon("alert")}<div><b>{low} lead(s) have a score below {min_score}.</b> They are imported as '
+                    f'Low fit and no emails or LinkedIn note are written for them.</div></div>' if low else "")
         confirm = (f'<div class="card"><h3>Confirm</h3><form method=post action="/leads/import/confirm">{ui.csrf_input(tok)}'
                    f'<input type=hidden name=token value="{E(token)}">{ai}'
-                   f'<p class="muted small">{full} lead(s) are complete in your file and become <b>Ready to review</b> straight away with no AI cost. '
+                   f'{low_note}<p class="muted small">{full} lead(s) are complete in your file and become <b>Ready to review</b> straight away with no AI cost. '
                    f'Nothing is emailed: you press Start emailing on each lead.</p>'
                    f'<div class="actions"><button class="btn btn-primary" data-confirm="Import {len(ok)} lead(s) now?">'
                    f'{ui.icon("check-circle", 16)} Import {len(ok)} lead(s)</button>'
