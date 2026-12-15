@@ -324,3 +324,15 @@ def test_fetch_leads_button_is_credit_light_and_does_not_email(eng):
         assert big.status_code == 303
         time.sleep(1.5)
         assert (eng.db.kv_get("manual_fetch") or {})["requested"] == 50         # capped at 50
+
+
+def test_login_locks_after_too_many_wrong_passwords(eng, monkeypatch):
+    import outbound.app as appmod
+    monkeypatch.setattr(appmod.time, "sleep", lambda s: None)
+    appmod._LOGIN_FAILS.clear()
+    with client(eng) as c:
+        for _ in range(8):
+            assert c.post("/login", data={"username": "admin", "password": "wrong"}, follow_redirects=False).status_code == 303
+        assert c.post("/login", data={"username": "admin", "password": "wrong"}).status_code == 429
+        assert c.post("/login", data={"username": "admin", "password": "pw"}).status_code == 429   # even the right one, while locked
+    appmod._LOGIN_FAILS.clear()

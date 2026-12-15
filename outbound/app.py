@@ -89,6 +89,10 @@ def _basic(header: str) -> tuple[str, str]:
         return "", ""
 
 
+_LOGIN_FAILS: dict[str, list[float]] = {}  # wrong-password times per client, to stop password guessing
+_MAX_FAILS, _LOCK_SECONDS = 8, 600
+
+
 def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -> FastAPI:
     state: dict[str, Any] = {"eng": eng}
 
@@ -243,10 +247,19 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
     @app.post("/login")
     def login_submit(request: Request, username: str = Form(""), password: str = Form(""), next: str = Form("/review"),
                      e: Engine = Depends(engine)):
+        who = (request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+               or (request.client.host if request.client else "?"))
+        now_t = time.time()
+        recent = [t for t in _LOGIN_FAILS.get(who, []) if now_t - t < _LOCK_SECONDS]
+        if len(recent) >= _MAX_FAILS or sum(1 for v in _LOGIN_FAILS.values() for t in v if now_t - t < _LOCK_SECONDS) >= 5 * _MAX_FAILS:
+            return HTMLResponse("<h3>Too many wrong passwords</h3><p>Login is locked for 10 minutes. Try again later.</p>",
+                                status_code=429)
         role = check_login(e, username.strip(), password)
         if not role:
+            _LOGIN_FAILS[who] = recent + [now_t]
             time.sleep(1)  # slow down password guessing
             return RedirectResponse(f"/login?error=1&next={quote(safe_next(next))}", status_code=303)
+        _LOGIN_FAILS.pop(who, None)
         e.db.audit("dashboard_login", None, role=role)
         r = RedirectResponse(safe_next(next), status_code=303)
         https = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
