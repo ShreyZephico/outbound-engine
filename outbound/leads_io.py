@@ -40,12 +40,12 @@ COLUMNS: list[tuple[str, bool, str, str, str]] = [
     ("industry", False, "Company industry.", "Information technology", "Text"),
     ("employees", False, "Company size (number of employees).", "120", "Whole number"),
     ("phone", False, "Phone number (only stored, never used for sending).", "+91 98250 00000", "Text"),
-    ("icp_score", False, "How good a fit the lead is, from your own judgement.", "8", "Whole number 1 to 10"),
-    ("email_subject", False, "Subject line of the sequence. Fill the subject and all 3 emails, or none of them.", "Quick question about your Databricks team", "Text"),
-    ("email_1", False, "Body of email 1 (the first email).", "Hi Priya, ...", "Text, at least 20 characters"),
-    ("email_2", False, "Body of email 2 (follow-up after a few days).", "Hi Priya, following up ...", "Text, at least 20 characters"),
-    ("email_3", False, "Body of email 3 (the last follow-up).", "Hi Priya, closing the loop ...", "Text, at least 20 characters"),
-    ("linkedin_note", False, "Short LinkedIn connection note.", "Hi Priya, would love to connect.", "Text"),
+    ("icp_score", False, "How good a fit the lead is. Empty = Claude scores it.", "8", "Whole number 1 to 10"),
+    ("email_subject", False, "Subject line of the sequence. Empty = Claude writes it.", "Quick question about your Databricks team", "Text"),
+    ("email_1", False, "Body of email 1. Empty = Claude writes it.", "Hi Priya, ...", "Text, at least 20 characters"),
+    ("email_2", False, "Body of email 2 (follow-up). Empty = Claude writes it.", "Hi Priya, following up ...", "Text, at least 20 characters"),
+    ("email_3", False, "Body of email 3 (last follow-up). Empty = Claude writes it.", "Hi Priya, closing the loop ...", "Text, at least 20 characters"),
+    ("linkedin_note", False, "Short LinkedIn connection note. Empty = Claude writes it.", "Hi Priya, would love to connect.", "Text"),
     ("own_signature", False, "yes if your email text already ends with your own signature; no = the app adds the signature.", "no", "yes or no (empty = no)"),
 ]
 KEYS = [c[0] for c in COLUMNS]
@@ -164,8 +164,8 @@ def build_template_xlsx() -> bytes:
     for line in [
         "1. Fill your leads on the sheet 'Leads', one lead per row, starting at row 2. Do not rename or remove the header row.",
         "2. Red headers are required (email, first_name). Blue headers are optional. Hover a header to see its help.",
-        "3. Leave the 4 email-text columns empty and Claude can score the lead and write the emails for you (uses Claude credits).",
-        "   Or fill email_subject, email_1, email_2 and email_3 yourself: then the lead is ready to review with no AI cost.",
+        "3. icp_score, email_subject, email_1, email_2, email_3 and linkedin_note are optional. Leave any of them empty and Claude fills them in after you confirm the import (uses Claude credits).",
+        "   Whatever you write yourself is kept as it is. A row with everything filled needs no Claude and costs nothing.",
         "4. Save the file as .xlsx (or export the 'Leads' sheet as .csv) and upload it on Leads > Import leads.",
         "5. The app first checks every row and shows exactly which rows fail and why. Nothing is saved until you confirm.",
         "6. The sheet 'Example' shows three filled rows. Do not leave the example rows in your 'Leads' sheet.",
@@ -339,10 +339,6 @@ def validate_rows(eng: Engine, rows: list[tuple[int, dict[str, str]]]) -> list[d
             if d["own_signature"] and d["own_signature"].lower() not in ("yes", "no", "y", "n", "true", "false", "1", "0"):
                 p.append("own_signature must be yes or no")
             filled = [k for k in COPY_KEYS if d[k]]
-            if filled and len(filled) < len(COPY_KEYS):
-                missing = [k for k in COPY_KEYS if not d[k]]
-                p.append("email text is incomplete: fill all of email_subject, email_1, email_2, email_3 or leave all empty "
-                         f"(missing: {', '.join(missing)})")
             for k in filled:
                 if k != "email_subject" and len(d[k]) < 20:
                     p.append(f"{k} is too short (at least 20 characters)")
@@ -361,6 +357,24 @@ def _truthy(v: str) -> bool:
 
 def has_copy(d: dict[str, str]) -> bool:
     return all(d.get(k) for k in COPY_KEYS)
+
+
+def fully_filled(d: dict[str, str]) -> bool:
+    """Every AI-fillable field is in the file: nothing is left for Claude."""
+    return has_copy(d) and bool(d.get("icp_score")) and bool(d.get("linkedin_note"))
+
+
+def ai_parts(d: dict[str, str]) -> list[str]:
+    """What Claude will fill in for this row."""
+    out = []
+    if not d.get("icp_score"):
+        out.append("fit score")
+    missing = [k for k in COPY_KEYS if not d.get(k)]
+    if missing:
+        out.append("emails" if len(missing) == len(COPY_KEYS) else "missing email text")
+    if not d.get("linkedin_note"):
+        out.append("LinkedIn note")
+    return out
 
 
 def _company_domain(d: dict[str, str]) -> str:
@@ -408,14 +422,17 @@ def apply_import(eng: Engine, results: list[dict[str, Any]]) -> dict[str, Any]:
                             title=d["title"] or None, linkedin_url=d["linkedin_url"] or None, timezone=d["timezone"] or None,
                             company_id=comp.id, person_data=person, signals={}, status=LeadStatus.NEW,
                             icp_score=int(d["icp_score"]) if d["icp_score"] else None)
-                if has_copy(d):
+                given = {k: d[k] for k in COPY_KEYS + ("linkedin_note",) if d[k]}
+                if given:
+                    lead.person_data = {**person, "import_given": {**given, "own_signature": _truthy(d["own_signature"])}}
+                if fully_filled(d):
                     lead.status = LeadStatus.READY
                     lead.angle = "imported"
-                    lead.linkedin_note = d["linkedin_note"] or None
+                    lead.linkedin_note = d["linkedin_note"]
                     lead.copy = {"angle": "imported", "facts_used": [], "subject_line": d["email_subject"], "icebreaker": "",
                                  "email_step_1": d["email_1"], "email_step_2": d["email_2"], "email_step_3": d["email_3"],
                                  "linkedin_note": d["linkedin_note"], "own_signature": _truthy(d["own_signature"])}
-                    lead.icp_reasoning = "Imported from a file with the email text written by you."
+                    lead.icp_reasoning = "Imported from a file with the score and email text written by you."
                 s.add(lead)
                 s.flush()
                 created.append(lead.id)
@@ -425,14 +442,61 @@ def apply_import(eng: Engine, results: list[dict[str, Any]]) -> dict[str, Any]:
     return {"created": created, "skipped": skipped}
 
 
+def complete_lead(eng: Engine, lead_id: int) -> str:
+    """Fill what the file left empty (fit score, email text, LinkedIn note) with Claude and keep what the person wrote.
+    The lead is never discarded for a low score: the person chose it. Stops at READY. Returns ready|copy_failed."""
+    from .brain.schemas import ANGLES  # noqa: F401  (schema check only)
+    from .copy_check import check_copy
+    from .loops.sourcing import build_context
+    with eng.db.session() as s:
+        lead = s.get(Lead, lead_id)
+        if lead.linkedin_url and not lead.signals:
+            lead.signals = eng.linkedin.fetch(lead.linkedin_url) or {}
+        given = dict((lead.person_data or {}).get("import_given") or {})
+        had_score = lead.icp_score is not None
+        context = build_context(lead, lead.company)
+    need_copy = not all(given.get(k) for k in COPY_KEYS) or not given.get("linkedin_note")
+    score = eng.brain.score(context)  # also gives the best hook for the emails
+    copy, errs = None, []
+    if need_copy:
+        learnings = eng.db.kv_get("copy_learnings", []) or []
+        copy = eng.brain.write_copy(context, score.best_hook, learnings)
+        copy, errs = check_copy(copy, context, eng.s.copy_rules, eng.s.offer)
+        if errs:
+            copy = eng.brain.write_copy(context, score.best_hook, learnings, feedback=errs)
+            copy, errs = check_copy(copy, context, eng.s.copy_rules, eng.s.offer)
+    with eng.db.session() as s:
+        lead = s.get(Lead, lead_id)
+        if not had_score:
+            lead.icp_score = score.icp_score
+        lead.icp_reasoning = score.reasoning if not had_score else "Fit score entered by you. " + (score.reasoning or "")
+        if copy is not None:
+            all_emails = all(given.get(k) for k in ("email_1", "email_2", "email_3"))
+            c = copy.model_dump()
+            c["subject_line"] = given.get("email_subject") or c["subject_line"]
+            c["email_step_1"] = given.get("email_1") or c["email_step_1"]
+            c["email_step_2"] = given.get("email_2") or c["email_step_2"]
+            c["email_step_3"] = given.get("email_3") or c["email_step_3"]
+            c["linkedin_note"] = given.get("linkedin_note") or c["linkedin_note"]
+            c["own_signature"] = bool(all_emails and given.get("own_signature"))
+            lead.copy = c
+            lead.angle = c["angle"]
+            lead.linkedin_note = c["linkedin_note"]
+            if errs:
+                lead.status = LeadStatus.COPY_FAILED
+                lead.copy = {**c, "qa_errors": errs}
+                eng.db.audit("copy_failed", lead_id, errors=errs)
+                return "copy_failed"
+        lead.status = LeadStatus.READY
+    return "ready"
+
+
 def run_ai_for(eng: Engine, lead_ids: list[int]) -> dict[str, int]:
-    """Let Claude score and write the emails for imported leads that have no email text (stops at READY)."""
-    from .loops.sourcing import process_lead
-    stats = {"ready": 0, "discarded": 0, "copy_failed": 0, "errors": 0}
+    """Claude completes every imported lead that has gaps (score, emails, LinkedIn note); one failure never stops the rest."""
+    stats = {"ready": 0, "copy_failed": 0, "errors": 0}
     for lid in lead_ids:
         try:
-            out = process_lead(eng, lid, push=False)
-            stats[{"ready": "ready", "discarded": "discarded", "copy_failed": "copy_failed"}.get(out, "ready")] += 1
+            stats[complete_lead(eng, lid)] += 1
         except Exception as e:
             stats["errors"] += 1
             log.exception("import AI processing of lead %s failed", lid)
@@ -541,8 +605,11 @@ def import_page(tok: str, last: dict[str, Any] | None = None) -> str:
 def report_page(tok: str, token: str, filename: str, results: list[dict[str, Any]], ignored: list[str]) -> str:
     ok = [r for r in results if not r["problems"]]
     bad = [r for r in results if r["problems"]]
-    with_copy = sum(1 for r in ok if has_copy(r["data"]))
-    need_ai = len(ok) - with_copy
+    need_ai = sum(1 for r in ok if not fully_filled(r["data"]))
+    full = len(ok) - need_ai
+    n_score = sum(1 for r in ok if not r["data"]["icp_score"])
+    n_mail = sum(1 for r in ok if not has_copy(r["data"]))
+    n_note = sum(1 for r in ok if not r["data"]["linkedin_note"])
     kpis = (f'<div class="kpis"><div class="kpi"><b>{len(results)}</b><span>rows read</span></div>'
             f'<div class="kpi"><b style="color:var(--green)">{len(ok)}</b><span>ready to import</span></div>'
             f'<div class="kpi"><b style="color:var(--red)">{len(bad)}</b><span>will fail</span></div></div>')
@@ -572,20 +639,20 @@ def report_page(tok: str, token: str, filename: str, results: list[dict[str, Any
     ok_html = ""
     if ok:
         ok_rows = [[str(r["row"]), E(r["data"]["email"]), E(" ".join(x for x in (r["data"]["first_name"], r["data"]["last_name"]) if x)),
-                    E(r["data"]["company_name"] or "-"), "written by you" if has_copy(r["data"]) else "Claude will write"]
+                    E(r["data"]["company_name"] or "-"), ("all from your file" if fully_filled(r["data"]) else "Claude fills: " + ", ".join(ai_parts(r["data"])))]
                    for r in ok[:100]]
         more = f'<p class="muted small">Showing the first 100 of {len(ok)}.</p>' if len(ok) > 100 else ""
         ok_html = (f'<div class="card"><h3>Rows that will be imported ({len(ok)})</h3>'
-                   + ui.table(["Row", "Email", "Name", "Company", "Email text"], ok_rows) + more + "</div>")
+                   + ui.table(["Row", "Email", "Name", "Company", "Score and emails"], ok_rows) + more + "</div>")
     if ok:
         ai = ""
         if need_ai:
-            ai = (f'<label class="send-opt"><input type=checkbox name=run_ai value=1 checked> <span><b>Let Claude score and write '
-                  f'the emails for the {need_ai} lead(s) without email text</b><small>Uses Claude credits (about 2 calls per lead). '
-                  f'Untick to import them only; they then wait with status New.</small></span></label>')
+            ai = (f'<div class="banner t-blue">{ui.icon("search")}<div><b>Claude will fill the gaps automatically for {need_ai} lead(s)</b>: '
+                  f'fit score for {n_score}, emails for {n_mail}, LinkedIn note for {n_note}. Anything you wrote in the file is kept. '
+                  f'This uses Claude credits (about 2 calls per lead) and runs in the background after you confirm.</div></div>')
         confirm = (f'<div class="card"><h3>Confirm</h3><form method=post action="/leads/import/confirm">{ui.csrf_input(tok)}'
                    f'<input type=hidden name=token value="{E(token)}">{ai}'
-                   f'<p class="muted small">{with_copy} lead(s) have your own email text and become <b>Ready to review</b> with no AI cost. '
+                   f'<p class="muted small">{full} lead(s) are complete in your file and become <b>Ready to review</b> straight away with no AI cost. '
                    f'Nothing is emailed: you press Start emailing on each lead.</p>'
                    f'<div class="actions"><button class="btn btn-primary" data-confirm="Import {len(ok)} lead(s) now?">'
                    f'{ui.icon("check-circle", 16)} Import {len(ok)} lead(s)</button>'
@@ -605,7 +672,7 @@ def done_page(created: int, failed_rows: list[dict[str, Any]], ai_started: bool,
     if need_ai:
         ai = (f'<div class="banner t-blue">{ui.icon("search")}<div><b>Claude is working on {need_ai} lead(s) in the background.</b> '
               f'You get a notification when it is done.</div></div>' if ai_started else
-              f'<div class="banner t-blue">{ui.icon("search")}<div>{need_ai} lead(s) have no email text yet (status New).</div></div>')
+              f'<div class="banner t-red">{ui.icon("alert")}<div>{need_ai} lead(s) still wait for Claude (status New).</div></div>')
     return (f'<div class="imp"><div class="card"><div class="done-all"><span class="todo-ic t-green">{ui.icon("check-circle", 20)}</span>'
             f'<span class="todo-txt"><b>{created} lead(s) imported</b><small>They are in your Leads list.</small></span></div>'
             f'<div class="actions"><a class="btn btn-primary" href="/leads">Open leads</a>'

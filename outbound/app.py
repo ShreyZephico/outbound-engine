@@ -711,7 +711,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                     body=leads_io.report_page(csrf_token(e), token, fname, results, ignored))
 
     @app.post("/leads/import/confirm", response_class=HTMLResponse)
-    def import_confirm(token: str = Form(""), run_ai: str = Form(""), csrf: str = Form(""), e: Engine = Depends(admin)):
+    def import_confirm(token: str = Form(""), csrf: str = Form(""), e: Engine = Depends(admin)):
         check_csrf(e, csrf)
         pend = e.db.kv_get("import_pending") or {}
         if not pend or not secrets.compare_digest(str(pend.get("token", "")), token):
@@ -728,7 +728,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
         e.db.kv_set("import_failed", {"token": token, "results": failed})
         e.db.kv_set("import_last", {"created": len(new_ids), "failed": len(failed), "file": pend.get("file")})
         e.db.audit("leads_imported", None, file=pend.get("file"), created=len(new_ids), failed=len(failed), claude_pending=len(need_ai))
-        ai_started = bool(run_ai) and bool(need_ai)
+        ai_started = bool(need_ai)
         if ai_started:
             threading.Thread(target=leads_io.run_ai_for, args=(e, need_ai), daemon=True, name="import-ai").start()
         return page(e, title="Import finished", active="leads",
@@ -1677,6 +1677,6 @@ _TOASTS = {
     "reply_sent": lambda who, d: ("Reply sent", f"Reply sent to {who}.", "blue", "sent"),
     "process_error": lambda who, d: ("Something needs a look", f"A problem came up with {who}. Click for details.", "red", "error"),
     "sourcing_run": lambda who, d: ("Lead fetch finished", f"{d.get('leads_created', 0)} new contact(s), {d.get('qualified', 0)} ready to review. Click to open the leads.", "green", "fetch"),
-    "import_finished": lambda who, d: ("Imported leads are ready", f"{d.get('ready', 0)} ready to review, {d.get('discarded', 0)} below your fit score, {d.get('copy_failed', 0)} failed copy checks. Click to open the leads.", "green", "fetch"),
+    "import_finished": lambda who, d: ("Imported leads are ready", f"{d.get('ready', 0)} ready to review, {d.get('copy_failed', 0)} failed copy checks, {d.get('errors', 0)} errors. Click to open the leads.", "green", "fetch"),
     "copy_failed": lambda who, d: ("Email writing failed", f"Could not write the emails for {who}.", "red", "error"),
 }

@@ -31,6 +31,18 @@ def confirm(c, page_text, **extra):
     return c.post("/leads/import/confirm", auth=AUTH, data={"csrf": tok(c), "token": token, **extra})
 
 
+def wait_ready(eng, email, timeout=10):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        with eng.db.session() as s:
+            l = s.scalar(select(Lead).where(Lead.email == email))
+            if l.status != LeadStatus.NEW:
+                return l.status
+        time.sleep(0.1)
+    raise AssertionError("Claude did not finish")
+
+
 def xlsx(rows, headers=None, sheet="Leads"):
     wb = Workbook()
     ws = wb.active
@@ -75,8 +87,13 @@ def test_csv_import_creates_every_valid_lead(eng):
     with eng.db.session() as s:
         a = s.scalar(select(Lead).where(Lead.email == "a1@acme-one.com"))
         b = s.scalar(select(Lead).where(Lead.email == "b1@beta-two.com"))
-        assert a.icp_score == 8 and a.timezone == "Asia/Kolkata" and a.company.name == "Acme One" and a.status == LeadStatus.NEW
+        assert a.icp_score == 8 and a.timezone == "Asia/Kolkata" and a.company.name == "Acme One"  # your score is kept
         assert b.company.domain == "beta-two.com"  # taken from the email
+    assert wait_ready(eng, "b1@beta-two.com") == LeadStatus.READY  # Claude filled the gaps in the background
+    with eng.db.session() as s:
+        b = s.scalar(select(Lead).where(Lead.email == "b1@beta-two.com"))
+        assert b.icp_score and b.copy["subject_line"] and b.copy["email_step_3"] and b.linkedin_note
+        assert s.scalar(select(Lead).where(Lead.email == "a1@acme-one.com")).copy["email_step_1"]
 
 
 def test_every_failure_reason_is_reported_per_row(eng):
@@ -105,18 +122,31 @@ def test_every_failure_reason_is_reported_per_row(eng):
     assert [bool(r["problems"]) for r in results] == [False, True, True, True, True, True, True, True, True]
 
 
-def test_incomplete_email_text_and_placeholders_fail(eng):
+def test_placeholders_and_short_text_fail_but_partial_text_is_allowed(eng):
     base = {"email": "z@zed.com", "first_name": "Zed"}
     r = leads_io.validate_rows(eng, [
-        (2, {**base, "email_subject": "Hello", "email_1": LONG}),
-        (3, {**base, "email": "y@zed.com", "email_subject": "Hi", "email_1": LONG, "email_2": LONG, "email_3": "Hi {{first_name}} this is long enough text"}),
-        (4, {**base, "email": "w@zed.com", "email_subject": "Hi", "email_1": LONG, "email_2": LONG, "email_3": "short"}),
+        (2, {**base, "email_subject": "Hello", "email_1": LONG}),  # partial: Claude fills the rest
+        (3, {**base, "email": "y@zed.com", "email_3": "Hi {{first_name}} this is long enough text"}),
+        (4, {**base, "email": "w@zed.com", "email_2": "short"}),
         (5, {**base, "email": "v@zed.com", "email_subject": "Hi", "email_1": LONG, "email_2": LONG, "email_3": LONG}),
     ])
-    assert "incomplete" in r[0]["problems"][0] and "email_2, email_3" in r[0]["problems"][0]
+    assert r[0]["problems"] == []
     assert any("placeholder" in p for p in r[1]["problems"])
     assert any("too short" in p for p in r[2]["problems"])
     assert r[3]["problems"] == []
+
+
+def test_partial_text_is_kept_and_gaps_are_filled_by_claude(eng):
+    csv = HEAD.strip() + ",email_1,linkedin_note" + chr(10) + "par@part.com,Pat,,,,,,," + chr(34) + LONG + " mine" + chr(34) + "," + chr(10)
+    with client(eng) as c:
+        r = upload(c, "p.csv", csv.encode())
+        assert "Claude will fill the gaps" in r.text and "Claude fills: fit score" in r.text
+        confirm(c, r.text)
+    assert wait_ready(eng, "par@part.com") == LeadStatus.READY
+    with eng.db.session() as s:
+        l = s.scalar(select(Lead).where(Lead.email == "par@part.com"))
+        assert l.copy["email_step_1"] == LONG + " mine"  # your text is kept
+        assert l.icp_score and l.copy["subject_line"] and l.copy["email_step_2"] and l.linkedin_note  # the rest is AI
 
 
 def test_xlsx_import_with_own_emails_is_ready_and_sendable(eng):
@@ -124,8 +154,9 @@ def test_xlsx_import_with_own_emails_is_ready_and_sendable(eng):
     row.update(email="meera@lakehouse.io", first_name="Meera", company_name="Lakehouse", icp_score=9, employees=120,
                email_subject="Quick question", email_1=LONG, email_2=LONG + " two", email_3=LONG + " three", own_signature="yes")
     with client(eng) as c:
+        row["linkedin_note"] = "Hi Meera, let us connect."
         r = upload(c, "l.xlsx", xlsx([[row[k] for k in leads_io.KEYS]]), "application/octet-stream")
-        assert "written by you" in r.text
+        assert "all from your file" in r.text and "Claude will fill" not in r.text
         assert "1 lead(s) imported" in confirm(c, r.text).text
     with eng.db.session() as s:
         l = s.scalar(select(Lead).where(Lead.email == "meera@lakehouse.io"))
@@ -200,18 +231,28 @@ def test_csrf_and_login_required(eng):
         assert r.status_code == 403
 
 
-def test_claude_option_scores_and_writes_for_leads_without_text(eng):
+def test_nothing_is_lost_when_claude_fails_on_one_lead(eng, monkeypatch):
+    real_run = leads_io.run_ai_for
     with client(eng) as c:
-        r = upload(c, "x.csv", (HEAD + "ai1@ai-corp.com,Ana,,VP Data,AI Corp,ai-corp.com,,\n").encode())
-        assert "Let Claude score and write" in r.text
-        confirm(c, r.text)  # no run_ai: stays NEW
+        r = upload(c, "x.csv", (HEAD + "ai1@ai-corp.com,Ana,,VP Data,AI Corp,ai-corp.com,,\nai2@ai-corp.com,Bo,,CTO,AI Corp,ai-corp.com,,\n").encode())
+        monkeypatch.setattr(leads_io, "run_ai_for", lambda e, ids: None)  # keep both leads at NEW for this check
+        confirm(c, r.text)
     with eng.db.session() as s:
-        lid = s.scalar(select(Lead.id).where(Lead.email == "ai1@ai-corp.com"))
-        assert s.get(Lead, lid).status == LeadStatus.NEW
-    stats = leads_io.run_ai_for(eng, [lid])
-    assert sum(stats.values()) == 1
+        ids = list(s.scalars(select(Lead.id).where(Lead.email.like("ai%@ai-corp.com")).order_by(Lead.id)))
+        assert all(s.get(Lead, i).status == LeadStatus.NEW for i in ids)
+    orig = eng.brain.score
+    calls = []
+
+    def flaky(ctx):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return orig(ctx)
+    monkeypatch.setattr(eng.brain, "score", flaky)
+    stats = real_run(eng, ids)
+    assert stats["errors"] == 1 and stats["ready"] == 1
     with eng.db.session() as s:
-        assert s.get(Lead, lid).status in (LeadStatus.READY, LeadStatus.DISCARDED_LOW_ICP, LeadStatus.COPY_FAILED)
+        assert sorted(s.get(Lead, i).status for i in ids) == [LeadStatus.NEW, LeadStatus.READY]
 
 
 def test_export_round_trip_and_formula_safety(eng):
