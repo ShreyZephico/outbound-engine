@@ -18,12 +18,12 @@ from zoneinfo import ZoneInfo
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import desc, func, or_, select
 
-from . import leads_io, ui
+from . import analytics, leads_io, ui
 from .db import AuditLog, Company, Lead, LeadStatus, Message, Reply, ScheduledAction, Suppression
 from .engine import Engine, build_engine
 from .loops.replies import approve_action, ingest_event, process_event, reject_action, send_manual_email
@@ -680,6 +680,43 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                 items.append({"id": a.id, "title": title, "text": text, "tone": tone, "kind": kind, "url": url})
         return {"latest": latest, "items": items}
 
+    # ----------------------------------------------------------- analytics
+    def _analytics_data(e: Engine, range: str, frm: str | None, to: str | None):
+        tz = ZoneInfo(ui.VIEWER_TZ)
+        period, err = analytics.resolve_period(range, frm, to, tz, e.now())
+        return period, err, analytics.compute(e, period)
+
+    @app.get("/analytics", response_class=HTMLResponse)
+    def analytics_page(range: str = "7d", frm: str | None = Query(None, alias="from"), to: str | None = None,
+                       e: Engine = Depends(admin)):
+        period, err, data = _analytics_data(e, range, frm, to)
+        return page(e, title="Analytics", active="analytics",
+                    body=analytics.render(data, period, csrf_token(e), err, e.s.dry_run))
+
+    @app.get("/analytics/export")
+    def analytics_export(range: str = "7d", frm: str | None = Query(None, alias="from"), to: str | None = None,
+                         format: str = "xlsx", e: Engine = Depends(admin)):
+        if VIEWER.get():
+            raise HTTPException(403, "export is only for the admin login")
+        period, _err, data = _analytics_data(e, range, frm, to)
+        stamp = f"{period.first.isoformat()}_{period.last.isoformat()}"
+        if format == "csv":
+            return _download(analytics.export_csv(data, period), "text/csv; charset=utf-8", f"analytics-{stamp}.csv")
+        return _download(analytics.export_xlsx(data, period),
+                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"analytics-{stamp}.xlsx")
+
+    @app.post("/leads/{lead_id}/meeting")
+    def toggle_meeting(lead_id: int, booked: str = Form("1"), csrf: str = Form(""), e: Engine = Depends(admin)):
+        check_csrf(e, csrf)
+        with e.db.session() as s:
+            lead = s.get(Lead, lead_id)
+            if not lead:
+                raise HTTPException(404)
+            lead.meeting_booked_at = e.now() if booked == "1" else None
+        e.db.audit("meeting_booked" if booked == "1" else "meeting_cleared", lead_id)
+        return back(f"/leads/{lead_id}", "Meeting marked as booked. It counts in Analytics." if booked == "1"
+                    else "Meeting mark removed.")
+
     # ----------------------------------------------------------- import / export
     def _download(content: bytes, ctype: str, filename: str) -> Response:
         return Response(content, media_type=ctype, headers={"Content-Disposition": f'attachment; filename="{filename}"',
@@ -859,7 +896,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
             seq = ""
         main = seq + acts_html + convo
         n_out = sum(1 for m in thread if m.direction == "out") if thread else 0
-        danger = _delete_card(l, tok, n_out, len(reps))
+        danger = _meeting_card(l, tok, ui.VIEWER_TZ) + _delete_card(l, tok, n_out, len(reps))
         body = (f'<a class="back" href="/leads">{ui.icon("arrow-left", 15)} All leads</a>{header}'
                 f'<div class="grid-2" style="margin-top:20px"><div>{main}</div>'
                 f'<div>{details}{why}{timeline}{danger}</div></div>')
@@ -1084,13 +1121,15 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
 
     # ----------------------------------------------------------- replies
     @app.get("/replies", response_class=HTMLResponse)
-    def replies_page(intent: str | None = None, step: str | None = None, e: Engine = Depends(admin)):
+    def replies_page(intent: str | None = None, step: str | None = None, q: str | None = None, e: Engine = Depends(admin)):
         now = e.now()
         with e.db.session() as s:
             all_counts = dict(s.execute(select(Reply.intent, func.count()).group_by(Reply.intent)).all())
             stmt = select(Reply, Lead).join(Lead, Reply.lead_id == Lead.id, isouter=True)
             if intent:
                 stmt = stmt.where(Reply.intent == intent)
+            if q:
+                stmt = stmt.where(Reply.text.ilike(f"%{q.strip()}%"))
             rows = s.execute(stmt.order_by(desc(Reply.created_at)).limit(300)).all()
             # the action each reply produced (draft, follow-up, ...), matched on the reply's email id
             by_reply: dict[str, ScheduledAction] = {}
@@ -1431,6 +1470,21 @@ def _delete_dialog(dlg_id: str, title: str, who_html: str, bulk: bool, action_at
             f'<div class="actions" style="justify-content:flex-end;margin-top:10px">'
             f'<button type=button class="btn btn-ghost" data-close>Cancel, keep it</button>'
             f'<button class="btn btn-danger-solid" {action_attrs}>{ui.icon("x", 16)} Yes, delete permanently</button></div></dialog>')
+
+
+def _meeting_card(l: Lead, tok: str, tzname: str) -> str:
+    if l.status in (LeadStatus.NEW, LeadStatus.DISCARDED_LOW_ICP, LeadStatus.COPY_FAILED, LeadStatus.READY, LeadStatus.REJECTED):
+        return ""
+    if l.meeting_booked_at:
+        when = l.meeting_booked_at.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(tzname)).strftime("%d %b %Y")
+        return (f'<div class="card card-pad" style="margin-top:16px"><h3 style="font-size:14px;margin-bottom:6px">'
+                f'{ui.icon("calendar", 16)} Meeting booked</h3><p class="muted small">Marked on {E(when)}. It counts in Analytics.</p>'
+                f'<form method=post action="/leads/{l.id}/meeting">{ui.csrf_input(tok)}<input type=hidden name=booked value="0">'
+                f'<button class="btn btn-ghost btn-sm">Undo</button></form></div>')
+    return (f'<div class="card card-pad" style="margin-top:16px"><h3 style="font-size:14px;margin-bottom:6px">'
+            f'{ui.icon("calendar", 16)} Meeting</h3><p class="muted small">Did this lead agree to a meeting? Mark it so Analytics can count it.</p>'
+            f'<form method=post action="/leads/{l.id}/meeting">{ui.csrf_input(tok)}<input type=hidden name=booked value="1">'
+            f'<button class="btn btn-primary btn-sm">{ui.icon("check-circle", 14)} Meeting booked</button></form></div>')
 
 
 def _delete_card(l: Lead, tok: str, sent: int, replies: int) -> str:

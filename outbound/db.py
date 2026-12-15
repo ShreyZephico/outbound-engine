@@ -78,6 +78,7 @@ class Lead(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
     pushed_at: Mapped[datetime | None] = mapped_column(DateTime)
     first_reply_at: Mapped[datetime | None] = mapped_column(DateTime)
+    meeting_booked_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)  # set by a person: a meeting was booked
 
     @property
     def full_name(self) -> str:
@@ -184,6 +185,9 @@ class Database:
                 cols = {r[1] for r in c.exec_driver_sql("PRAGMA table_info(messages)")}
                 if cols and "cc" not in cols:
                     c.exec_driver_sql("ALTER TABLE messages ADD COLUMN cc VARCHAR(1000)")
+                lcols = {r[1] for r in c.exec_driver_sql("PRAGMA table_info(leads)")}
+                if lcols and "meeting_booked_at" not in lcols:
+                    c.exec_driver_sql("ALTER TABLE leads ADD COLUMN meeting_booked_at DATETIME")
 
     @contextmanager
     def session(self) -> Iterator[Session]:
