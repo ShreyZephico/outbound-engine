@@ -9,3 +9,12 @@ linkedin-tasks.csv
 *.pyc
 *.db
 exports/
+
+# Docker image exports and per-environment secrets / test data
+*.tar
+.env.*
+!.env.example
+docker-test-data/
+prod-test-data/
+prod-data/
+test-data/
