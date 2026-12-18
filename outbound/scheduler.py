@@ -9,6 +9,8 @@ import time
 from datetime import datetime
 from typing import Callable
 
+import httpx
+
 from .engine import Engine
 from .loops.guardrails import run_guardrails
 from .loops.inbox import poll_inbox
@@ -26,6 +28,7 @@ class Scheduler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_poll = 0.0
+        self._last_keepalive = 0.0
         self._locks = {"sourcing": threading.Lock(), "guardrails": threading.Lock()}
 
     def start(self) -> None:
@@ -71,6 +74,22 @@ class Scheduler:
             pass
         run_sourcing(self.eng)
 
+    def _keepalive(self) -> None:
+        """Backup for hosts that put idle apps to sleep (e.g. Render free): call our own public /health.
+        The request goes through the host proxy, so it counts as traffic. An external monitor
+        (UptimeRobot, every 5 min) stays the primary; this only helps while the app is awake."""
+        every = self.eng.s.keepalive_seconds
+        url = self.eng.s.public_base_url
+        if every <= 0 or "localhost" in url or "127.0.0.1" in url:
+            return
+        if time.monotonic() - self._last_keepalive < every:
+            return
+        self._last_keepalive = time.monotonic()
+        try:
+            httpx.get(url + "/health", timeout=10)
+        except Exception as e:
+            log.warning("keepalive ping failed: %s", e)
+
     def tick(self) -> None:
         now_local = datetime.now(self.eng.s.tz)
         self._daily("guardrails", self.eng.s.guardrails_time, lambda: run_guardrails(self.eng), now_local)
@@ -81,6 +100,7 @@ class Scheduler:
                 poll_inbox(self.eng)
             except Exception as e:  # Zoho hiccup: try again next time, never kill the loop
                 log.warning("inbox poll failed: %s", e)
+        self._keepalive()
         process_pending_events(self.eng)
         run_due_actions(self.eng)
         run_reminders(self.eng)

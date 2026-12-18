@@ -1,0 +1,6 @@
+# Caddy = web server that gets and renews the HTTPS certificate by itself.
+# DOMAIN comes from .env (for example DOMAIN=outbound.yourcompany.com).
+{$DOMAIN} {
+    encode gzip
+    reverse_proxy engine:8000
+}

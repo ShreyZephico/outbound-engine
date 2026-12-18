@@ -1,0 +1,28 @@
+# Production stack for a VPS: the engine (port 8000 stays private) + Caddy (public HTTPS on 80/443).
+# Start:  docker compose -f docker-compose.prod.yml up -d --build
+# Needs in .env:  DOMAIN=outbound.yourcompany.com   and   PUBLIC_BASE_URL=https://outbound.yourcompany.com
+services:
+  engine:
+    build: .
+    env_file: .env
+    expose: ["8000"]            # only Caddy can reach it; it is NOT published to the internet
+    volumes:
+      - ./data:/app/data        # SQLite DB lives here (keep it, and back it up)
+      - ./config:/app/config    # ICP / knowledge base / suppression list
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    depends_on: [engine]
+    environment:
+      - DOMAIN=${DOMAIN}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data        # keeps the HTTPS certificate across restarts
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

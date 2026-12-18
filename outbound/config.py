@@ -113,6 +113,7 @@ class Settings:
     send_start_limit: int = 5       # emails allowed on the first sending day (warm-up)
     send_ramp_per_day: int = 2      # extra emails allowed per day after that, up to daily_send_limit
     inbox_poll_seconds: int = 120   # how often the Zoho inbox is checked for replies and bounces
+    keepalive_seconds: int = 0      # >0: the engine calls its own PUBLIC_BASE_URL/health this often (hosts that sleep idle apps)
     # Slack reminders
     reminder_minutes: int = 30      # heads-up this long before a scheduled email / follow-up
     approval_nag_hours: int = 4     # remind once if a draft has waited this long for approval
@@ -200,6 +201,7 @@ def load_settings(env_file: str | Path | None = None, **overrides: Any) -> Setti
         send_start_limit=_int("SEND_START_LIMIT", 5),
         send_ramp_per_day=_int("SEND_RAMP_PER_DAY", 2),
         inbox_poll_seconds=_int("INBOX_POLL_SECONDS", 120),
+        keepalive_seconds=_int("KEEPALIVE_SECONDS", 0),
         reminder_minutes=_int("REMINDER_MINUTES", 30),
         approval_nag_hours=_int("APPROVAL_NAG_HOURS", 4),
         digest_time=_str("DIGEST_TIME", "09:00"),
