@@ -1,0 +1,16 @@
+# Litestream: copies every change of the SQLite database to Cloudflare R2 within seconds.
+# Copy to /opt/outbound/litestream.yml and put your Cloudflare account id in the endpoint.
+# Keys come from litestream.env (R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY); Litestream expands ${VARS}.
+dbs:
+  - path: /data/outbound.db
+    replicas:
+      - type: s3
+        bucket: outbound-backups
+        path: litestream
+        endpoint: https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+        region: auto
+        force-path-style: true
+        access-key-id: ${R2_ACCESS_KEY_ID}
+        secret-access-key: ${R2_SECRET_ACCESS_KEY}
+        retention: 336h            # keep 14 days of history (point-in-time restore)
+        snapshot-interval: 24h     # a full snapshot once a day, WAL changes in between

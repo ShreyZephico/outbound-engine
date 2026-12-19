@@ -1,6 +1,16 @@
 # Caddy = web server that gets and renews the HTTPS certificate by itself.
-# DOMAIN comes from .env (for example DOMAIN=outbound.yourcompany.com).
+# DOMAIN comes from .env (DOMAIN=outbound.partners.zephico.com). Port 80 redirects to HTTPS automatically.
 {$DOMAIN} {
-    encode gzip
-    reverse_proxy engine:8000
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	reverse_proxy engine:8000
 }

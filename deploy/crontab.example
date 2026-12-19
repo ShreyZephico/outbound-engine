@@ -1,0 +1,10 @@
+# Install as the deploy user:  crontab deploy/crontab.example   (then check with: crontab -l)
+# Times are server time = Asia/Kolkata (IST). The engine's own jobs run at 00:05 (guardrails) and 06:00 (sourcing).
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+
+# health watchdog every 5 minutes
+*/5 * * * * /opt/outbound/deploy/watchdog.sh >> /opt/outbound/logs/watchdog.log 2>&1
+
+# nightly backup at 03:00 IST (clear of the 00:05 and 06:00 jobs)
+0 3 * * * /opt/outbound/deploy/backup.sh >> /opt/outbound/logs/backup.log 2>&1

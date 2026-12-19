@@ -1,0 +1,28 @@
+# Secrets: loaded at runtime via env_file, never baked into the image
+.env
+.env.*
+*.env
+!.env.example
+!*.env.example
+
+# Local state and data (mounted as volumes in compose)
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+
+# Image exports
+*.tar
+*.tar.gz
+
+# Dev / tooling
+.git
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+docs/
+.claude/

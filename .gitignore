@@ -18,3 +18,9 @@ docker-test-data/
 prod-test-data/
 prod-data/
 test-data/
+*.tar.gz
+*.env
+!*.env.example
+backups/
+*.db-wal
+*.db-shm

@@ -299,7 +299,21 @@ def cmd_circuit(a):
 def cmd_serve(a):
     import uvicorn
     from .app import create_app
+    # workers=1 on purpose: the scheduler runs inside the app process, so a second worker would be a second
+    # scheduler and could send every email twice. (The scheduler's file lock is the second safety net.)
     uvicorn.run(create_app(), host=a.host, port=a.port, workers=1)
+
+
+def cmd_backup(a):
+    from .backup import BackupError, backup_sqlite, sqlite_path
+    s = load_settings()
+    try:
+        out = backup_sqlite(sqlite_path(s.database_url), Path(a.dest), keep_days=a.keep_days)
+    except BackupError as e:
+        print(f"BACKUP FAILED: {e}", file=sys.stderr)
+        return 1
+    print(out)
+    return 0
 
 
 def cmd_demo(a):
@@ -367,6 +381,10 @@ def main(argv: list[str] | None = None) -> int:
     x.add_argument("--host", default="0.0.0.0")
     x.add_argument("--port", type=int, default=8000)
     x.set_defaults(fn=cmd_serve)
+    x = sub.add_parser("backup", help="safe, integrity-checked SQLite backup (gzip), prunes old copies")
+    x.add_argument("--dest", default=str(ROOT / "backups"))
+    x.add_argument("--keep-days", type=int, default=14)
+    x.set_defaults(fn=cmd_backup)
     x = sub.add_parser("demo", help="offline end-to-end simulation (no keys needed)")
     x.add_argument("--real-claude", action="store_true", help="use the real Claude API for the brain")
     x.set_defaults(fn=cmd_demo)

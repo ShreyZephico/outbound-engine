@@ -370,3 +370,24 @@ def test_breaker_trips_on_unsubscribes_at_warmed_volume(eng, per_day):
 def test_breaker_stays_closed_below_thresholds_at_warmed_volume(eng):
     _history(eng, 55, 4, bounced=int(220 * 0.02), unsub=int(220 * 0.01))
     assert run_guardrails(eng)["tripped"] == [] and not eng.db.kv_get("circuit_open")
+
+
+# ------------------------------------------------------------------ backups
+def test_backup_is_consistent_checked_and_pruned(eng, tmp_path):
+    import gzip
+    import os
+    import sqlite3
+    from outbound.backup import backup_sqlite, sqlite_path
+    run_sourcing(eng, limit=1)
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    old = dest / "outbound-2020-01-01-0300.db.gz"
+    old.write_bytes(b"x")
+    os.utime(old, (0, 0))
+    out = backup_sqlite(sqlite_path(eng.s.database_url), dest, keep_days=14)
+    assert out.exists() and not old.exists()
+    restored = tmp_path / "restored.db"
+    restored.write_bytes(gzip.decompress(out.read_bytes()))
+    with sqlite3.connect(restored) as c:
+        assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert c.execute("select count(*) from leads").fetchone()[0] >= 1
