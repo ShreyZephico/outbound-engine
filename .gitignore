@@ -24,3 +24,6 @@ test-data/
 backups/
 *.db-wal
 *.db-shm
+
+# server-side secret files prepared locally, copied with scp, never committed
+.deploy-secrets/
