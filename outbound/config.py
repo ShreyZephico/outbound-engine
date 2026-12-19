@@ -109,10 +109,19 @@ class Settings:
     reply_delay_minutes: tuple[int, int] = (15, 60)
     # sending: Zoho has no campaigns, so the engine runs the 3-step sequence and its own daily cap
     sequence_delays_days: tuple[int, int] = (3, 4)   # business days before email 2, then before email 3
-    daily_send_limit: int = 30      # hard ceiling of new + follow-up emails per day from the mailbox
-    send_start_limit: int = 5       # emails allowed on the first sending day (warm-up)
-    send_ramp_per_day: int = 2      # extra emails allowed per day after that, up to daily_send_limit
+    # daily cap per sending mailbox (new + follow-up emails), for a mailbox that is already warmed up:
+    # WARMUP_START on day 1, +WARMUP_INCREMENT every WARMUP_INCREMENT_EVERY_DAYS days, never above DAILY_CAP_MAX
+    warmup_start: int = 40
+    warmup_increment: int = 5
+    warmup_increment_every_days: int = 3
+    daily_cap_max: int = 55
+    warmup_start_date: str = ""     # YYYY-MM-DD; empty = the first day with a real (non-dry-run) send, stored in the DB
+    send_gap_seconds: tuple[int, int] = (120, 420)  # random pause between two real sends (no bursts)
     inbox_poll_seconds: int = 120   # how often the Zoho inbox is checked for replies and bounces
+    zoho_timeout_seconds: float = 20.0  # per Zoho API call; keeps a slow Zoho from blocking the scheduler
+    zoho_max_retries: int = 3           # retries for reads; a send is retried only if it surely never arrived
+    # only one process may run the scheduler (two = duplicate emails): it must hold this file lock
+    scheduler_lock_file: Path = ROOT / "data/scheduler.lock"
     keepalive_seconds: int = 0      # >0: the engine calls its own PUBLIC_BASE_URL/health this often (hosts that sleep idle apps)
     # Slack reminders
     reminder_minutes: int = 30      # heads-up this long before a scheduled email / follow-up
@@ -197,10 +206,16 @@ def load_settings(env_file: str | Path | None = None, **overrides: Any) -> Setti
         business_hours=_range("BUSINESS_HOURS", "9-17"),
         reply_delay_minutes=_range("REPLY_DELAY_MINUTES", "15-60"),
         sequence_delays_days=_range("SEQUENCE_DELAYS_DAYS", "3-4"),
-        daily_send_limit=_int("DAILY_SEND_LIMIT", 30),
-        send_start_limit=_int("SEND_START_LIMIT", 5),
-        send_ramp_per_day=_int("SEND_RAMP_PER_DAY", 2),
+        warmup_start=_int("WARMUP_START", _int("SEND_START_LIMIT", 40)),     # old name still accepted
+        warmup_increment=_int("WARMUP_INCREMENT", 5),
+        warmup_increment_every_days=max(1, _int("WARMUP_INCREMENT_EVERY_DAYS", 3)),
+        daily_cap_max=_int("DAILY_CAP_MAX", _int("DAILY_SEND_LIMIT", 55)),  # old name still accepted
+        warmup_start_date=_str("WARMUP_START_DATE"),
+        send_gap_seconds=_range("SEND_GAP_SECONDS", "120-420"),
         inbox_poll_seconds=_int("INBOX_POLL_SECONDS", 120),
+        zoho_timeout_seconds=_float("ZOHO_TIMEOUT_SECONDS", 20.0),
+        zoho_max_retries=_int("ZOHO_MAX_RETRIES", 3),
+        scheduler_lock_file=_path("SCHEDULER_LOCK_FILE", "data/scheduler.lock"),
         keepalive_seconds=_int("KEEPALIVE_SECONDS", 0),
         reminder_minutes=_int("REMINDER_MINUTES", 30),
         approval_nag_hours=_int("APPROVAL_NAG_HOURS", 4),

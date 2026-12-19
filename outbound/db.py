@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from sqlalchemy import (
     JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint,
-    create_engine, func, select,
+    create_engine, event, func, select,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
+
+
+log = logging.getLogger("outbound.db")
 
 
 def utcnow() -> datetime:
@@ -112,7 +116,28 @@ class Message(Base):
     provider_id: Mapped[str | None] = mapped_column(String(64), index=True)
     dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
     cc: Mapped[str | None] = mapped_column(String(1000))  # comma-separated CC addresses of an outgoing email
+    mailbox: Mapped[str | None] = mapped_column(String(320), index=True)  # sending mailbox (null = the default one)
     at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class SendClaim(Base):
+    """One row per real (non-dry-run) outgoing email, written and COMMITTED before the mail API is called.
+    `key` is unique, so the same email can never be sent twice: a sequence step is `seq:<lead>:<step>`, an
+    automatic reply `send_reply:<inbound message id>`. status: sending -> sent | failed | needs_review.
+    A claim left in `sending` (crash mid-send, or Zoho timed out so we can't tell) is never retried by itself:
+    it becomes needs_review and a person decides."""
+    __tablename__ = "send_claims"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(255), unique=True)
+    lead_id: Mapped[int | None] = mapped_column(Integer, index=True)  # no FK: the record outlives a deleted lead
+    action_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    step: Mapped[int | None] = mapped_column(Integer)
+    mailbox: Mapped[str | None] = mapped_column(String(320))
+    status: Mapped[str] = mapped_column(String(16), default="sending", index=True)
+    provider_id: Mapped[str | None] = mapped_column(String(64))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class Reply(Base):
@@ -170,12 +195,27 @@ class KV(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+def _sqlite_pragmas(dbapi_conn, _record) -> None:
+    """Crash-safe, concurrent-friendly SQLite: WAL (readers never block the writer, needed by Litestream),
+    wait up to 5 s for a lock instead of failing, fsync at checkpoints, and enforce foreign keys."""
+    cur = dbapi_conn.cursor()
+    try:
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA busy_timeout=5000")
+        cur.execute("PRAGMA synchronous=NORMAL")
+        cur.execute("PRAGMA foreign_keys=ON")
+    finally:
+        cur.close()
+
+
 class Database:
     def __init__(self, url: str):
         kwargs: dict[str, Any] = {"future": True}
         if url.startswith("sqlite"):
             kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
         self.engine = create_engine(url, **kwargs)
+        if self.engine.dialect.name == "sqlite":
+            event.listen(self.engine, "connect", _sqlite_pragmas)
         self.Session = sessionmaker(self.engine, expire_on_commit=False)
 
     def create_all(self) -> None:
@@ -185,9 +225,45 @@ class Database:
                 cols = {r[1] for r in c.exec_driver_sql("PRAGMA table_info(messages)")}
                 if cols and "cc" not in cols:
                     c.exec_driver_sql("ALTER TABLE messages ADD COLUMN cc VARCHAR(1000)")
+                if cols and "mailbox" not in cols:
+                    c.exec_driver_sql("ALTER TABLE messages ADD COLUMN mailbox VARCHAR(320)")
                 lcols = {r[1] for r in c.exec_driver_sql("PRAGMA table_info(leads)")}
                 if lcols and "meeting_booked_at" not in lcols:
                     c.exec_driver_sql("ALTER TABLE leads ADD COLUMN meeting_booked_at DATETIME")
+        else:  # Postgres: the same forward-only column additions
+            with self.engine.begin() as c:
+                c.exec_driver_sql("ALTER TABLE messages ADD COLUMN IF NOT EXISTS mailbox VARCHAR(320)")
+        self._backfill_send_claims()
+
+    def duplicate_sends(self) -> list[tuple[int, int, int]]:
+        """(lead_id, step, count) for every sequence step that was really sent more than once (history check)."""
+        with self.session() as s:
+            return [tuple(r) for r in s.execute(
+                select(Message.lead_id, Message.step, func.count()).where(
+                    Message.direction == "out", Message.step.is_not(None), Message.dry_run.is_(False))
+                .group_by(Message.lead_id, Message.step).having(func.count() > 1)).all()]
+
+    def _backfill_send_claims(self) -> None:
+        """Older databases: record every sequence email already sent as a `sent` claim, so the guard covers
+        history too. Steps that already went out twice are reported, never 'fixed' or failed on."""
+        if self.kv_get("send_claims_backfilled"):
+            return
+        dups = self.duplicate_sends()
+        if dups:
+            log.warning("history check: %d sequence step(s) were sent more than once before the guard existed: %s",
+                        len(dups), dups[:20])
+            self.kv_set("duplicate_sends_found", [list(d) for d in dups])
+        with self.session() as s:
+            rows = s.execute(select(Message.lead_id, Message.step, func.min(Message.provider_id), func.min(Message.at))
+                             .where(Message.direction == "out", Message.step.is_not(None), Message.dry_run.is_(False))
+                             .group_by(Message.lead_id, Message.step)).all()
+            have = set(s.scalars(select(SendClaim.key)).all())
+            for lead_id, step, pid, at in rows:
+                key = f"seq:{lead_id}:{step}"
+                if key not in have:
+                    s.add(SendClaim(key=key, lead_id=lead_id, step=step, status="sent", provider_id=pid,
+                                    created_at=at, sent_at=at))
+        self.kv_set("send_claims_backfilled", True)
 
     @contextmanager
     def session(self) -> Iterator[Session]:

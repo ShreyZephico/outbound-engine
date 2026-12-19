@@ -29,7 +29,8 @@ _TLD = {"in": "in", "com": "com", "eu": "eu", "au": "com.au", "jp": "jp", "ca": 
 
 class ZohoMailClient:
     def __init__(self, *, client_id: str, client_secret: str, refresh_token: str, from_email: str,
-                 dc: str = "in", transport: httpx.BaseTransport | None = None, sleep=None, now=time.time):
+                 dc: str = "in", transport: httpx.BaseTransport | None = None, sleep=None, now=time.time,
+                 timeout: float = 20.0, max_retries: int = 3):
         tld = _TLD.get(dc.lower(), dc.lower())
         self.accounts_url = f"https://accounts.zoho.{tld}"
         self.from_email = from_email
@@ -39,7 +40,8 @@ class ZohoMailClient:
         self._token_exp = 0.0
         self._account_id: str | None = None
         self._inbox_id: str | None = None
-        kw: dict[str, Any] = {"transport": transport}
+        # short timeouts + few retries: a slow Zoho must never hold the scheduler thread for minutes
+        kw: dict[str, Any] = {"transport": transport, "timeout": timeout, "max_retries": max_retries}
         if sleep:
             kw["sleep"] = sleep
         self.auth = HttpClient("zoho-auth", self.accounts_url, {}, **kw)
@@ -56,9 +58,9 @@ class ZohoMailClient:
         self._token_exp = self._now() + float(res.get("expires_in", 3600))
         return self._token
 
-    def _call(self, method: str, path: str, **kw: Any) -> Any:
+    def _call(self, method: str, path: str, *, idempotent: bool = True, **kw: Any) -> Any:
         headers = {"Authorization": f"Zoho-oauthtoken {self._access_token()}", "Accept": "application/json"}
-        return self.http.request(method, path, headers=headers, **kw)
+        return self.http.request(method, path, headers=headers, idempotent=idempotent, **kw)
 
     # ------------------------------------------------------------- accounts
     @property
@@ -93,7 +95,7 @@ class ZohoMailClient:
         }
         if cc:
             body["ccAddress"] = cc
-        res = self._call("POST", f"/api/accounts/{self.account_id}/messages", json=body)
+        res = self._call("POST", f"/api/accounts/{self.account_id}/messages", json=body, idempotent=False)
         data = res.get("data") or {}
         return {"message_id": str(data.get("messageId") or ""), "raw": res}
 
@@ -110,7 +112,8 @@ class ZohoMailClient:
         if cc:
             body["ccAddress"] = cc
         try:
-            res = self._call("POST", f"/api/accounts/{self.account_id}/messages/{reply_to}", json=body)
+            res = self._call("POST", f"/api/accounts/{self.account_id}/messages/{reply_to}", json=body,
+                             idempotent=False)
         except ApiError as e:
             if e.status not in (400, 404):
                 raise

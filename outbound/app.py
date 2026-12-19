@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import desc, func, or_, select
 
@@ -27,7 +27,8 @@ from . import analytics, leads_io, ui
 from .db import AuditLog, Company, Lead, LeadStatus, Message, Reply, ScheduledAction, Suppression
 from .engine import Engine, build_engine
 from .loops.replies import approve_action, ingest_event, process_event, reject_action, send_manual_email
-from .loops.sending import SEQ, daily_cap, sent_today, unsub_email_from_token
+from . import send_guard
+from .loops.sending import SEQ, cap_status, confirm_sequence_sent, daily_cap, sent_today, unsub_email_from_token
 from .loops.sourcing import MAX_MANUAL_FETCH, manual_fetch, push_lead
 from .textutil import parse_cc
 
@@ -94,18 +95,21 @@ _MAX_FAILS, _LOCK_SECONDS = 8, 600
 
 
 def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -> FastAPI:
-    state: dict[str, Any] = {"eng": eng}
+    state: dict[str, Any] = {"eng": eng, "sched": None}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if state["eng"] is None:
             state["eng"] = build_engine()
         sched = None
+        # RUN_SCHEDULER=false: dashboard only (local testing next to a live server). The scheduler also refuses to
+        # start if another process holds data/scheduler.lock, so two copies never both send.
         run = start_scheduler if start_scheduler is not None else os.getenv("RUN_SCHEDULER", "true").lower() != "false"
         if run:
             from .scheduler import Scheduler
             sched = Scheduler(state["eng"])
             sched.start()
+            state["sched"] = sched
         yield
         if sched:
             sched.stop()
@@ -174,8 +178,25 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
     # ----------------------------------------------------------------- public
     @app.get("/health")
     def health(e: Engine = Depends(engine)):
-        # public uptime check only: says nothing about how the system is set up (that's on /system)
-        return {"ok": True}
+        """Public uptime check: is the database reachable and is the scheduler doing its job. No settings,
+        counts or secrets (those are on /system). 503 when something is broken, so a watchdog can restart it."""
+        try:
+            with e.db.engine.connect() as c:
+                c.exec_driver_sql("SELECT 1")
+            db_ok = True
+        except Exception:
+            db_ok = False
+        sched = state["sched"]
+        if sched is None:
+            sched_state, sched_ok = "off", True          # RUN_SCHEDULER=false on purpose
+        elif sched.state == "locked out":
+            sched_state, sched_ok = "locked out (another copy runs it)", True
+        else:
+            sched_ok = sched.healthy()
+            sched_state = "running" if sched_ok else f"not working ({sched.state})"
+        ok = db_ok and sched_ok
+        return JSONResponse({"ok": ok, "db": "ok" if db_ok else "unreachable", "scheduler": sched_state},
+                            status_code=200 if ok else 503)
 
     def _unsub_page(e: Engine, title: str, msg: str, button: str = "") -> HTMLResponse:
         company = E((e.s.offer or {}).get("company_name", ""))
@@ -1179,7 +1200,7 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
 
     # ----------------------------------------------------------- system
     @app.get("/system", response_class=HTMLResponse)
-    def system(e: Engine = Depends(admin)):
+    def system(msg: str | None = None, tone: str = "green", e: Engine = Depends(admin)):
         sset = e.s
         g = e.db.kv_get("last_guardrails") or {}
         learnings = e.db.kv_get("copy_learnings", []) or []
@@ -1207,12 +1228,16 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                     f'<dt>Min ICP score</dt><dd>{sset.icp_min_score}/10</dd>'
                     f'<dt>Last sourcing</dt><dd>{E(_ist_date(e.db.kv_get("last_run_sourcing")))}</dd></dl></div>')
         poll = e.db.kv_get("last_inbox_poll")
+        cs = cap_status(e)
         zoho_ok = e.s.mock_mode or bool(e.s.zoho_refresh_token and e.s.zoho_from_email)
         mailcard = (f'<div class="card card-pad"><h3 style="font-size:14px;margin-bottom:12px">{ui.icon("mail", 16)} Email sending (Zoho Mail)</h3>'
                     f'<dl class="kv"><dt>Connection</dt><dd>{ui.chip("Connected", "green") if zoho_ok else ui.chip("Not set up (see README)", "red")}</dd>'
                     f'<dt>Sends from</dt><dd>{E(e.s.zoho_from_email or "-")}</dd>'
-                    f'<dt>Sent today</dt><dd>{sent_today(e)} of {daily_cap(e)} allowed <span class="muted small">(warm-up: starts at {sset.send_start_limit}, '
-                    f'+{sset.send_ramp_per_day}/day, max {sset.daily_send_limit})</span></dd>'
+                    f'<dt>Today&#39;s cap</dt><dd>{cs["sent"]} sent of {cs["cap"]}, {cs["remaining"]} left'
+                    f'{" (" + str(cs["reserved_followups"]) + " kept for follow-ups due today)" if cs["reserved_followups"] else ""}'
+                    f' <span class="muted small">tomorrow {cs["cap_tomorrow"]}; starts at {sset.warmup_start}, '
+                    f'+{sset.warmup_increment} every {sset.warmup_increment_every_days} days, max {sset.daily_cap_max}'
+                    f'{"; day 1 was " + E(cs["day_one"]) if cs["day_one"] else "; day 1 = first real send"}</span></dd>'
                     f'<dt>Sequence</dt><dd>3 emails, {sset.sequence_delays_days[0]} then {sset.sequence_delays_days[1]} business days apart; stops when they reply</dd>'
                     f'<dt>Inbox checked</dt><dd>{E(ui.ago(datetime.fromisoformat(poll), e.now()) + " IST") if poll else "not yet"} '
                     f'<span class="muted small">(every {sset.inbox_poll_seconds} seconds)</span></dd></dl></div>')
@@ -1247,10 +1272,40 @@ def create_app(eng: Engine | None = None, start_scheduler: bool | None = None) -
                  '<p class="small muted" style="margin:10px 0 0"><b>LinkedIn tasks</b>: a spreadsheet of people to connect with '
                  'on LinkedIn by hand, with the note Claude wrote for each. <b>Stats report</b>: every number in plain words '
                  '(developers can still get the <a href="/stats" target="_blank">raw JSON</a>).</p>')
-        body = (f'<div class="grid-2"><div style="display:grid;gap:16px">{switches}{target}{learn}</div>'
+        review_rows = send_guard.needs_review(e)
+        review = ""
+        if review_rows:
+            tok = csrf_token(e)
+            items = "".join(
+                f'<li style="margin-bottom:10px"><b>{E(c.key)}</b> <span class="muted small">{E(str(c.created_at)[:16])} UTC: '
+                f'{E((c.error or "")[:200])}</span><div class="actions" style="margin-top:6px">'
+                f'<form method=post action="/system/sends/{c.id}">{ui.csrf_input(tok)}<input type=hidden name=sent value=1>'
+                f'<button class="btn btn-ghost">It is in the Sent folder (keep as sent)</button></form>'
+                f'<form method=post action="/system/sends/{c.id}">{ui.csrf_input(tok)}<input type=hidden name=sent value=0>'
+                f'<button class="btn btn-ghost">It is NOT in the Sent folder (send again)</button></form></div></li>'
+                for c in review_rows)
+            review = ui.section("Emails to check", f'<ul style="margin:0;padding-left:18px">{items}</ul>',
+                                sub="Zoho did not answer clearly, or the engine stopped while sending. These were not "
+                                    "resent by themselves. Look in the Sent folder of the mailbox, then choose.")
+        body = (review + f'<div class="grid-2"><div style="display:grid;gap:16px">{switches}{target}{learn}</div>'
                 f'<div style="display:grid;gap:16px">{schedule}{mailcard}{gd}{usage}</div></div>'
                 + ui.section("Exports", tools))
-        return page(e, title="System", active="system", body=body)
+        return page(e, title="System", active="system", body=body, msg=msg, tone=tone)
+
+    @app.post("/system/sends/{claim_id}")
+    def resolve_send(claim_id: int, sent: str = Form("1"), csrf: str = Form(""), e: Engine = Depends(admin)):
+        check_csrf(e, csrf)
+        from .db import SendClaim
+        with e.db.session() as s:
+            c = s.get(SendClaim, claim_id)
+            key, aid = (c.key, c.action_id) if c else ("", None)
+        if not key:
+            raise HTTPException(404)
+        send_guard.resolve(e, claim_id, was_sent=sent == "1")
+        if sent == "1" and key.startswith("seq:") and aid:
+            confirm_sequence_sent(e, aid)  # record it and queue the next step, as if Zoho had answered
+        return back("/system", "Marked as sent; nothing will be resent." if sent == "1"
+                    else "Released: it will be sent at the next check (within a minute).")
 
     @app.get("/linkedin-tasks.csv")
     def linkedin_tasks(e: Engine = Depends(admin)):

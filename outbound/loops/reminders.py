@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 from datetime import timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from ..db import Lead, ScheduledAction
+from ..db import InboundEvent, Lead, Message, ScheduledAction, SendClaim
 from ..engine import Engine
-from .sending import SEQ, when_text
+from .sending import SEQ, cap_status, when_text
 
 log = logging.getLogger("outbound.reminders")
 
@@ -64,7 +64,21 @@ def _digest(eng: Engine) -> int:
             ScheduledAction.kind.in_([SEQ, "reengage", "send_reply"])).order_by(ScheduledAction.run_at)).all()
         waiting = s.scalars(select(ScheduledAction.id).where(ScheduledAction.status == "awaiting_approval")).all()
         lines = [f"  • {when_text(eng, a.run_at)}: {_what(a)} to {l.full_name or l.email}" for a, l in due[:10]]
-    msg = f":sunrise: Good morning! Today: {len(due)} email(s) scheduled, {len(waiting)} draft(s) waiting for your approval."
+        # yesterday in numbers (schedule timezone)
+        ylo = (day_start - timedelta(days=1)).astimezone(timezone.utc).replace(tzinfo=None)
+        sent_y = s.scalar(select(func.count()).select_from(Message).where(
+            Message.direction == "out", Message.step.is_not(None), Message.dry_run.is_(False),
+            Message.at >= ylo, Message.at < lo)) or 0
+        ev = dict(s.execute(select(InboundEvent.event_type, func.count()).where(
+            InboundEvent.received_at >= ylo, InboundEvent.received_at < lo).group_by(InboundEvent.event_type)).all())
+        review = s.scalar(select(func.count()).select_from(SendClaim).where(SendClaim.status == "needs_review")) or 0
+    cs = cap_status(eng)
+    msg = (f":sunrise: Good morning! Yesterday: {sent_y} sent, {ev.get('reply_received', 0)} replies, "
+           f"{ev.get('email_bounced', 0)} bounces, {ev.get('lead_unsubscribed', 0)} unsubscribes.\n"
+           f"Today: cap {cs['cap']} (tomorrow {cs['cap_tomorrow']}), {len(due)} email(s) scheduled, "
+           f"{len(waiting)} draft(s) waiting for your approval.")
+    if review:
+        msg += f"\n:warning: {review} email(s) need a check (may or may not have gone out): {eng.link('/system')}"
     if lines:
         msg += "\n" + "\n".join(lines)
     if waiting:

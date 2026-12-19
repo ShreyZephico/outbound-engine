@@ -315,13 +315,14 @@ def test_emails_wait_for_prospect_business_hours(eng):
 
 
 def test_daily_cap_and_warmup(eng):
-    assert daily_cap(eng) == eng.s.send_start_limit
+    assert daily_cap(eng) == 40                        # already-warmed mailbox: day 1 = WARMUP_START
     eng.db.kv_set("first_send_date", (eng.now().date() - timedelta(days=4)).isoformat())
-    assert daily_cap(eng) == eng.s.send_start_limit + 4 * eng.s.send_ramp_per_day
+    assert daily_cap(eng) == 45                        # +5 after every 3 days
     eng.db.kv_set("first_send_date", (eng.now().date() - timedelta(days=400)).isoformat())
-    assert daily_cap(eng) == eng.s.daily_send_limit
+    assert daily_cap(eng) == eng.s.daily_cap_max == 55
     eng.db.kv_set("first_send_date", None)
-    eng.s.send_start_limit = 2
+    eng.s.warmup_start = 2
+    eng.s.send_gap_seconds = (0, 0)  # test the cap alone, not the spacing between sends
     run_sourcing(eng)
     eng.clock[0] += timedelta(hours=26)
     results = run_due_actions(eng, limit=50)

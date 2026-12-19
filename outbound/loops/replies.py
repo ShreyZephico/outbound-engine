@@ -10,6 +10,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from .. import send_guard
+from ..clients.http import SendUncertain
 from ..db import InboundEvent, Lead, LeadStatus, Message, Reply, ScheduledAction, Suppression
 from ..engine import Engine
 from ..textutil import parse_cc, strip_quoted
@@ -366,8 +368,31 @@ def _run_action(eng: Engine, aid: int) -> str:
             log.info("[DRY RUN] would reply to %s: %s", email, payload["body"][:200])
             payload["dry_run"] = True
         else:
-            pid = eng.mail.reply(reply_to=payload.get("reply_to"), to=email, subject=payload["subject"],
-                                 text=text)["message_id"]
+            # one automatic reply / re-engagement per inbound message, ever
+            key = (f"{kind}:{lead_id}:{payload['reply_to']}" if payload.get("reply_to") else f"action:{aid}")
+            if not send_guard.claim(eng, key, lead_id=lead_id, action_id=aid):
+                state = send_guard.claim_status(eng, key)
+                with eng.db.session() as s:
+                    a = s.get(ScheduledAction, aid)
+                    a.payload = payload
+                _finish(eng, aid, "cancelled", f"send guard: this reply is already {state}; not sent again")
+                return "duplicate"
+            try:
+                pid = eng.mail.reply(reply_to=payload.get("reply_to"), to=email, subject=payload["subject"],
+                                     text=text)["message_id"]
+            except SendUncertain as e:
+                send_guard.mark_review(eng, key, str(e))
+                with eng.db.session() as s:
+                    a = s.get(ScheduledAction, aid)
+                    a.payload = payload
+                _finish(eng, aid, "needs_review", f"unclear whether it was sent: {e}")
+                eng.notify.send(f"Reply to {email} may or may not have gone out ({e}). Not resent automatically: "
+                                f"check the Sent folder, then mark it on {eng.link('/system')}.", urgent=True)
+                return "needs_review"
+            except Exception as e:
+                send_guard.mark_failed(eng, key, str(e))
+                raise
+            send_guard.mark_sent(eng, key, pid)
         record_message(eng, lead_id, "out", payload["subject"], text, pid, dry_run=eng.s.dry_run)
         with eng.db.session() as s:
             a = s.get(ScheduledAction, aid)
@@ -426,8 +451,21 @@ def send_manual_email(eng: Engine, lead_id: int, subject: str, body: str, cc: st
     text = compose(eng, body, email)
     pid = None
     if not eng.s.dry_run:
-        pid = eng.mail.reply(reply_to=reply_to, to=email, subject=subject, text=text,
-                             cc=", ".join(cc_list) or None)["message_id"]
+        # same text to the same lead twice (double click, browser resubmit) is refused
+        key = "manual:%d:%s" % (lead_id, hashlib.sha1(f"{subject}\n{body}".encode()).hexdigest()[:16])
+        if not send_guard.claim(eng, key, lead_id=lead_id):
+            raise ValueError("This exact email was already sent to this lead (or is being sent). Not sent again.")
+        try:
+            pid = eng.mail.reply(reply_to=reply_to, to=email, subject=subject, text=text,
+                                 cc=", ".join(cc_list) or None)["message_id"]
+        except SendUncertain as e:
+            send_guard.mark_review(eng, key, str(e))
+            raise ValueError(f"Zoho did not answer clearly ({e}). The email may have gone out: check the Sent "
+                             f"folder before trying again.") from e
+        except Exception as e:
+            send_guard.mark_failed(eng, key, str(e))
+            raise
+        send_guard.mark_sent(eng, key, pid)
     record_message(eng, lead_id, "out", subject, text, pid, dry_run=eng.s.dry_run, cc=", ".join(cc_list) or None)
     with eng.db.session() as s:
         lead = s.get(Lead, lead_id)

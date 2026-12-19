@@ -27,7 +27,8 @@ def inbound(eng, email, text):
 
 def test_health_is_public_and_minimal(eng):
     with client(eng) as c:
-        assert c.get("/health").json() == {"ok": True}
+        # status only: database + scheduler state, nothing about settings, counts or keys
+        assert c.get("/health").json() == {"ok": True, "db": "ok", "scheduler": "off"}
         assert c.post("/webhooks/instantly", json={}).status_code in (404, 405)  # the old webhook is gone
 
 
@@ -185,7 +186,7 @@ def test_nothing_private_is_public(eng):
     with client(eng) as c:
         for path in ("/docs", "/redoc", "/openapi.json"):
             assert c.get(path).status_code == 404
-        assert c.get("/health").json() == {"ok": True}
+        assert set(c.get("/health").json()) == {"ok", "db", "scheduler"}
         for path in ("/review", "/leads", "/leads/1", "/followups", "/approvals", "/approvals/1", "/replies",
                      "/system", "/report", "/stats", "/linkedin-tasks.csv"):
             r = c.get(path, headers={"accept": "text/html"}, follow_redirects=False)

@@ -63,7 +63,7 @@ def run_sourcing(eng: Engine, limit: int | None = None, *, push: bool = True, cr
     """Find `limit` new leads. push=False stops at READY so a person decides; credit_factor caps how many Apollo
     email reveals (credits) one run may spend per wanted lead; enrich_orgs=False skips the paid company enrichment."""
     stats = {"needed": 0, "orgs_seen": 0, "orgs_skipped": 0, "people_enriched": 0, "leads_created": 0,
-             "qualified": 0, "discarded": 0, "copy_failed": 0, "pushed": 0, "errors": 0}
+             "qualified": 0, "discarded": 0, "copy_failed": 0, "pushed": 0, "errors": 0, "unverified_skipped": 0}
     breaker = eng.db.kv_get("circuit_open")
     if breaker:
         eng.notify.send(f"Sourcing skipped: circuit breaker is open ({breaker.get('reason')}). "
@@ -150,11 +150,13 @@ def run_sourcing(eng: Engine, limit: int | None = None, *, push: bool = True, cr
             eng.db.audit("process_error", lid, error=str(e))
 
     eng.db.audit("sourcing_run", None, **stats)
+    log.warning("sourcing: %d leads created, %d contacts skipped because their email was not verified",
+                stats["leads_created"], stats["unverified_skipped"])
     eng.notify.send(
         f"{label}: {stats['leads_created']} new verified contacts -> {stats['qualified']} qualified "
         f"({stats['discarded']} below ICP, {stats['copy_failed']} failed copy QA), "
         f"{stats['pushed']} queued to email{' [DRY RUN]' if eng.s.dry_run else ''}. "
-        f"Apollo email reveals used: {stats['people_enriched']}. "
+        f"Apollo email reveals used: {stats['people_enriched']} ({stats['unverified_skipped']} skipped: not verified). "
         f"Claude calls so far: {eng.brain.usage['calls']}.")
     return stats
 
@@ -169,6 +171,10 @@ def _extract_contacts(eng: Engine, company_id: int, domain: str, person_filters:
         person = eng.apollo.enrich_person(cand["apollo_id"])
         stats["people_enriched"] += 1
         if not person or not person.get("email") or person.get("email_status") != "verified":
+            # only Apollo-verified addresses: catch-all / guessed / unavailable ones bounce and hurt the domain
+            stats["unverified_skipped"] += 1
+            log.info("skipped %s: email status %r", (person or {}).get("email") or cand.get("apollo_id"),
+                     (person or {}).get("email_status"))
             continue
         email = person["email"].lower()
         with eng.db.session() as s:

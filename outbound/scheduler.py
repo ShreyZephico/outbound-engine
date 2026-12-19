@@ -4,6 +4,8 @@ checks the Zoho inbox every couple of minutes, and drains the event + scheduled-
 from __future__ import annotations
 
 import logging
+import os
+import socket
 import threading
 import time
 from datetime import datetime
@@ -11,6 +13,7 @@ from typing import Callable
 
 import httpx
 
+from . import send_guard
 from .engine import Engine
 from .loops.guardrails import run_guardrails
 from .loops.inbox import poll_inbox
@@ -30,15 +33,72 @@ class Scheduler:
         self._last_poll = 0.0
         self._last_keepalive = 0.0
         self._locks = {"sourcing": threading.Lock(), "guardrails": threading.Lock()}
+        self._lock_fh = None
+        self.state = "not started"   # running | locked out | stopped
+        self.last_tick = 0.0         # time.monotonic() of the last finished tick (health check)
 
-    def start(self) -> None:
+    # ------------------------------------------------------------ single instance
+    def acquire_lock(self) -> bool:
+        """Exclusive, non-blocking flock on SCHEDULER_LOCK_FILE (default data/scheduler.lock). The OS frees it
+        when the process dies, so a crash never leaves a stale lock. Two containers that share the data folder
+        on one host see the same lock."""
+        path = self.eng.s.scheduler_lock_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            import fcntl
+        except ImportError:  # Windows dev machines: no flock; production runs on Linux
+            log.warning("file locking not available on this OS: single-instance guard is off")
+            return True
+        fh = open(path, "a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.seek(0)
+            holder = fh.read().strip()
+            fh.close()
+            self._holder = holder
+            return False
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"pid {os.getpid()} on {socket.gethostname()}\n")
+        fh.flush()
+        self._lock_fh = fh
+        return True
+
+    def start(self) -> bool:
+        if not self.acquire_lock():
+            self.state = "locked out"
+            msg = (f"A second copy of the engine tried to start its scheduler, but another copy already runs it "
+                   f"({getattr(self, '_holder', '') or 'lock held'}). This copy will NOT send or read email. "
+                   f"Stop the extra copy: two schedulers would send duplicate emails.")
+            log.error(msg)
+            try:
+                self.eng.notify.send(msg, urgent=True)
+            except Exception as e:
+                log.warning("could not alert Slack: %s", e)
+            return False
+        send_guard.recover_interrupted(self.eng)
         self._thread = threading.Thread(target=self._loop, name="outbound-scheduler", daemon=True)
         self._thread.start()
-        log.info("scheduler started (sourcing %s, guardrails %s, tz %s)", self.eng.s.sourcing_time,
-                 self.eng.s.guardrails_time, self.eng.s.schedule_timezone)
+        self.state = "running"
+        log.warning("scheduler started (sourcing %s, guardrails %s, tz %s)", self.eng.s.sourcing_time,
+                    self.eng.s.guardrails_time, self.eng.s.schedule_timezone)
+        return True
 
     def stop(self) -> None:
         self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+        self.state = "stopped"
+        if self._lock_fh:
+            self._lock_fh.close()  # releases the flock
+            self._lock_fh = None
+
+    def healthy(self, max_silence: float = 600.0) -> bool:
+        """The thread is alive and finished a tick recently (a hung Zoho call would show up here)."""
+        if self.state != "running" or not self._thread or not self._thread.is_alive():
+            return False
+        return self.last_tick == 0.0 or time.monotonic() - self.last_tick < max_silence
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -46,6 +106,7 @@ class Scheduler:
                 self.tick()
             except Exception as e:  # never let the loop die
                 log.exception("tick failed: %s", e)
+            self.last_tick = time.monotonic()
             self._stop.wait(self.interval)
 
     def _daily(self, name: str, at: str, fn: Callable[[], object], now_local: datetime) -> None:

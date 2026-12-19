@@ -72,7 +72,8 @@ def build_engine(settings: Settings | None = None, *, mock: bool | None = None, 
         from .clients.linkedin import ApifySignals, NoSignals
         apollo = ApolloClient(s.apollo_api_key, s.apollo_people_search_path)
         mail = ZohoMailClient(client_id=s.zoho_client_id, client_secret=s.zoho_client_secret,
-                              refresh_token=s.zoho_refresh_token, from_email=s.zoho_from_email, dc=s.zoho_dc)
+                              refresh_token=s.zoho_refresh_token, from_email=s.zoho_from_email, dc=s.zoho_dc,
+                              timeout=s.zoho_timeout_seconds, max_retries=s.zoho_max_retries)
         if s.linkedin_provider == "apify" and s.apify_token:
             linkedin = ApifySignals(s.apify_token, s.apify_profile_actor, s.apify_posts_actor, s.apify_input)
         elif s.linkedin_provider == "mock":
