@@ -14,7 +14,10 @@ out=$(docker exec outbound-engine outbound backup --dest /app/backups --keep-day
 echo "$(date '+%F %T') local backup: $APP_DIR/backups/$(basename "$out")"
 
 if [ -n "${RCLONE_REMOTE:-}" ]; then
-  rclone copy "$APP_DIR/backups" "$RCLONE_REMOTE" --include '*.db.gz' --max-age 25h
+  # a pinned, current rclone from its official image: Ubuntu's packaged rclone (1.60) gets
+  # "501 Not Implemented" from Cloudflare R2 on the first try. Uses the deploy user's rclone.conf.
+  docker run --rm -v "$HOME/.config/rclone:/config/rclone:ro" -v "$APP_DIR/backups:/backups:ro" \
+    "rclone/rclone:${RCLONE_IMAGE_TAG:-1.76.1}" copy /backups "$RCLONE_REMOTE" --include '*.db.gz' --max-age 25h
   echo "$(date '+%F %T') off-site copy: $RCLONE_REMOTE"
 else
   echo "RCLONE_REMOTE not set in ops.env: off-site copy skipped" >&2

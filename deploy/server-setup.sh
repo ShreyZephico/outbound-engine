@@ -80,13 +80,21 @@ fi
 case "$answer" in
   [Nn]*) echo "left as it is" ;;
   *)
-    cat > /etc/ssh/sshd_config.d/99-keys-only.conf <<'CONF'
+    # sshd keeps the FIRST value it reads, and cloud images ship 50-cloud-init.conf with
+    # "PasswordAuthentication yes": our file must sort before it, hence 01-
+    rm -f /etc/ssh/sshd_config.d/99-keys-only.conf
+    cat > /etc/ssh/sshd_config.d/01-keys-only.conf <<'CONF'
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 CONF
+    sshd -t
     systemctl reload ssh || systemctl reload sshd
-    echo "password login off (keys only)"
+    if grep -qi '^passwordauthentication no' <<< "$(sshd -T)"; then
+      echo "password login off (keys only)"
+    else
+      echo "WARNING: sshd still allows password login; check /etc/ssh/sshd_config.d/" >&2
+    fi
     ;;
 esac
 
